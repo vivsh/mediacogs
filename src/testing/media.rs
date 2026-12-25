@@ -59,6 +59,38 @@ pub enum MediaCall<'a> {
     ProbeMedia(&'a ProbeMedia<'a>),
     /// Validate media.
     ValidateMedia(&'a ValidateMedia<'a>),
+    /// Fit a still thumbnail.
+    ImageThumbnail(&'a ImageThumbnail<'a>),
+    /// Select and fit a displayed frame.
+    #[cfg(feature = "ffmpeg")]
+    VideoThumbnail(&'a VideoThumbnail<'a>),
+    /// Publish the last displayed picture.
+    #[cfg(feature = "ffmpeg")]
+    ExtractLastFrame(&'a ExtractLastFrame<'a>),
+    /// Mix audio tracks.
+    #[cfg(feature = "ffmpeg")]
+    MixAudio(&'a MixAudio<'a>),
+    /// Trim by elapsed time.
+    #[cfg(feature = "ffmpeg")]
+    TrimVideo(&'a TrimVideo<'a>),
+    /// Trim by output frame count.
+    #[cfg(feature = "ffmpeg")]
+    TrimVideoFrames(&'a TrimVideoFrames<'a>),
+    /// Copy a picture stream with the requested soundtrack.
+    #[cfg(feature = "ffmpeg")]
+    CopyVideoStream(&'a CopyVideoStream<'a>),
+    /// Measure the audio duration.
+    #[cfg(feature = "ffmpeg")]
+    AudioDuration(&'a AudioDuration<'a>),
+    /// Count decoded samples.
+    #[cfg(feature = "ffmpeg")]
+    CountAudioSamples(&'a CountAudioSamples<'a>),
+    /// Measure displayed picture timing.
+    #[cfg(feature = "ffmpeg")]
+    MeasurePictureTiming(&'a MeasurePictureTiming<'a>),
+    /// Detect sustained audio.
+    #[cfg(feature = "ffmpeg")]
+    DetectAudibleSpan(&'a DetectAudibleSpan<'a>),
     /// Compose a video.
     #[cfg(feature = "ffmpeg")]
     RenderVideo(&'a RenderVideo<'a>),
@@ -108,6 +140,19 @@ impl<R: ScriptedRequest> MediaStep<R> {
 /// Typed constructors for embedding media steps in other test scripts.
 pub struct Media;
 macro_rules! operation {
+    ($method:ident, $request:ident, file) => {
+        operation!($method, $request, Fixture, async |r: $request<'_>, f: Fixture| {
+            f.publish(r.output.into()).await
+        });
+    };
+    ($method:ident, $request:ident, image) => {
+        operation!($method, $request, Fixture, async |r: $request<'_>, f: Fixture| {
+            f.publish(r.output).await
+        });
+    };
+    ($method:ident, $request:ident, $value:ty) => {
+        operation!($method, $request, $value, async |_, v| Ok(v));
+    };
     ($method:ident, $request:ident, $response:ty, $apply:expr) => {
         impl ScriptedRequest for $request<'_> {
             type Response = $response;
@@ -155,28 +200,39 @@ macro_rules! operation {
         }
     };
 }
-operation!(
-    render_image,
-    RenderImage,
-    Fixture,
-    async |r: RenderImage<'_>, f: Fixture| f.publish(r.output).await
-);
+operation!(render_image, RenderImage, image);
+operation!(image_thumbnail, ImageThumbnail, image);
 operation!(
     render_text,
     RenderText,
     Fixture,
     async |r: RenderText<'_>, f: Fixture| f.publish(r.into_output()).await
 );
-operation!(measure_text, MeasureText, Canvas, async |_, v| Ok(v));
-operation!(probe_media, ProbeMedia, MediaInfo, async |_, v| Ok(v));
-operation!(validate_media, ValidateMedia, (), async |_, v| Ok(v));
+operation!(measure_text, MeasureText, Canvas);
+operation!(probe_media, ProbeMedia, MediaInfo);
+operation!(validate_media, ValidateMedia, ());
 #[cfg(feature = "ffmpeg")]
-operation!(
-    render_video,
-    RenderVideo,
-    Fixture,
-    async |r: RenderVideo<'_>, f: Fixture| f.publish(r.output.into()).await
-);
+operation!(render_video, RenderVideo, file);
+#[cfg(feature = "ffmpeg")]
+operation!(video_thumbnail, VideoThumbnail, image);
+#[cfg(feature = "ffmpeg")]
+operation!(extract_last_frame, ExtractLastFrame, file);
+#[cfg(feature = "ffmpeg")]
+operation!(mix_audio, MixAudio, file);
+#[cfg(feature = "ffmpeg")]
+operation!(trim_video, TrimVideo, file);
+#[cfg(feature = "ffmpeg")]
+operation!(trim_video_frames, TrimVideoFrames, file);
+#[cfg(feature = "ffmpeg")]
+operation!(copy_video_stream, CopyVideoStream, file);
+#[cfg(feature = "ffmpeg")]
+operation!(audio_duration, AudioDuration, Duration);
+#[cfg(feature = "ffmpeg")]
+operation!(count_audio_samples, CountAudioSamples, u64);
+#[cfg(feature = "ffmpeg")]
+operation!(measure_picture_timing, MeasurePictureTiming, PictureTiming);
+#[cfg(feature = "ffmpeg")]
+operation!(detect_audible_span, DetectAudibleSpan, AudibleSpan);
 
 impl MediaMockBuilder {
     /// Add an inspected step to the current branch.

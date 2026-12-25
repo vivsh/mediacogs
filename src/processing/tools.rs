@@ -1,4 +1,4 @@
-pub(super) use super::publish::render;
+pub(super) use super::publish::{render, staged};
 use super::{MediaProcessor, diagnostic::*};
 use crate::{ErrorBody, MediaError, redact::text as sanitized_text};
 use std::{

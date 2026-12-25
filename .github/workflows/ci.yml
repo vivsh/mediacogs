@@ -25,6 +25,8 @@ jobs:
           cargo test --no-default-features
           cargo test
           cargo test --no-default-features --features testing
+          cargo test --no-default-features --features downloads
+          cargo test --all-features
           cargo clippy --all-features --all-targets -- -D warnings
           RUSTDOCFLAGS="-D warnings -D missing-docs" cargo doc --no-deps --all-features
           cargo package --no-verify
@@ -32,4 +34,5 @@ jobs:
           tar --strip-components=1 -C "$RUNNER_TEMP/package" -xf "$CARGO_TARGET_DIR"/package/*.crate
           cd "$RUNNER_TEMP/package"
           export CARGO_TARGET_DIR="$RUNNER_TEMP/package-build"
-          cargo test --all-features -- --include-ignored
+          cargo test --all-features
+          cargo test --features testing -- --include-ignored

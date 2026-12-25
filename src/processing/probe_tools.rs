@@ -1,6 +1,6 @@
 use super::{
-    MediaProcessor,
-    client::ExecuteLocal,
+    ExecuteLocal, LocalRequest, MediaProcessor,
+    client::private,
     diagnostic::*,
     probe::{MediaInfo, MediaProfile, ProbeMedia, StreamInfo, StreamKind, ValidateMedia, bad},
     tools::{self, Runner},
@@ -8,15 +8,111 @@ use super::{
 use crate::{Canvas, MediaError};
 use serde::Deserialize;
 use std::{path::Path, time::Duration};
+use tokio::io::AsyncBufReadExt;
 
 pub(super) const AUDIO: &str = "wav,mp3,flac,ogg,mov,aac,aiff";
 const FORMATS: &str = "wav,mp3,flac,ogg,mov,aac,aiff,matroska,webm,png_pipe,jpeg_pipe,webp_pipe";
+const TIME_OP: &str = "measure_picture_timing";
+/// Playback span and average interval derived from actual frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PictureTiming {
+    /// End of final displayed frame relative to the first.
+    pub duration: Duration,
+    /// Mean interval between displayed pictures.
+    pub average_frame_interval: Duration,
+}
+/// Duration source selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DurationBasis {
+    /// Read container duration.
+    Container,
+    /// Prefer audio stream duration with container fallback.
+    StreamOrContainer,
+}
 impl ExecuteLocal<ProbeMedia<'_>> for MediaProcessor {
     async fn execute(&self, req: ProbeMedia<'_>) -> Result<MediaInfo, MediaError> {
         if let Some(info) = super::still_codec::probe(req.input).await? {
             return Ok(info);
         }
         metadata(self, req.input, "probe_media").await
+    }
+}
+/// Measures a positive audio duration.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct AudioDuration<'a> {
+    /// Local input file.
+    pub input: &'a Path,
+    /// Duration measurement basis.
+    pub basis: DurationBasis,
+}
+impl<'a> AudioDuration<'a> {
+    /// Constructs the required inputs for AudioDuration.
+    pub fn new(input: &'a Path) -> Self {
+        Self {
+            input,
+            basis: DurationBasis::Container,
+        }
+    }
+    /// Duration measurement basis.
+    pub fn with_basis(mut self, value: DurationBasis) -> Self {
+        self.basis = value;
+        self
+    }
+}
+impl private::Sealed for AudioDuration<'_> {}
+impl LocalRequest for AudioDuration<'_> {
+    type Output = Duration;
+}
+impl ExecuteLocal<AudioDuration<'_>> for MediaProcessor {
+    async fn execute(&self, req: AudioDuration<'_>) -> Result<Duration, MediaError> {
+        duration(self, req, "audio_duration").await
+    }
+}
+/// Counts decoded samples on the requested clock.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct CountAudioSamples<'a> {
+    /// Local input file.
+    pub input: &'a Path,
+    /// Requested sample clock in Hz.
+    pub at_rate_hz: u32,
+}
+impl<'a> CountAudioSamples<'a> {
+    /// Constructs the required inputs for CountAudioSamples.
+    pub fn new(input: &'a Path, at_rate_hz: u32) -> Self {
+        Self { input, at_rate_hz }
+    }
+}
+impl private::Sealed for CountAudioSamples<'_> {}
+impl LocalRequest for CountAudioSamples<'_> {
+    type Output = u64;
+}
+impl ExecuteLocal<CountAudioSamples<'_>> for MediaProcessor {
+    async fn execute(&self, req: CountAudioSamples<'_>) -> Result<u64, MediaError> {
+        samples(self, req).await
+    }
+}
+/// Measures the decoded picture timeline.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct MeasurePictureTiming<'a> {
+    /// Local input file.
+    pub input: &'a Path,
+}
+impl<'a> MeasurePictureTiming<'a> {
+    /// Constructs the required inputs for MeasurePictureTiming.
+    pub fn new(input: &'a Path) -> Self {
+        Self { input }
+    }
+}
+impl private::Sealed for MeasurePictureTiming<'_> {}
+impl LocalRequest for MeasurePictureTiming<'_> {
+    type Output = PictureTiming;
+}
+impl ExecuteLocal<MeasurePictureTiming<'_>> for MediaProcessor {
+    async fn execute(&self, req: MeasurePictureTiming<'_>) -> Result<PictureTiming, MediaError> {
+        timing(self, req, TIME_OP).await
     }
 }
 impl ExecuteLocal<ValidateMedia<'_>> for MediaProcessor {
@@ -174,6 +270,272 @@ pub(super) async fn metadata(
     Ok(read(r, path, op, FORMATS, false).await?.0)
 }
 /// Measure a positive duration using the selected fallback policy.
+pub(super) async fn duration(
+    r: &impl Runner,
+    req: AudioDuration<'_>,
+    op: &'static str,
+) -> Result<Duration, MediaError> {
+    let (info, _) = read(r, req.input, op, AUDIO, false).await?;
+    let audio = info
+        .audio()
+        .ok_or_else(|| bad(op, "missing audio stream"))?;
+    let duration = match req.basis {
+        DurationBasis::Container => info.container_duration,
+        DurationBasis::StreamOrContainer => audio.duration.or(info.container_duration),
+    };
+    duration
+        .filter(|v| !v.is_zero())
+        .ok_or_else(|| bad(op, "missing positive audio duration"))
+}
+/// Spool frame records to private temporary storage and fold them without retaining the timeline in memory.
+async fn frames(
+    r: &impl Runner,
+    op: &'static str,
+    path: &Path,
+    stream: &str,
+    fields: &str,
+    mut visit: impl FnMut(&str) -> Result<(), MediaError> + Send,
+) -> Result<(), MediaError> {
+    tools::staged(
+        op,
+        None,
+        LocalStage::Probe,
+        "Measurement completed",
+        async |temp| {
+            let output = temp.join("frames");
+            let mut cmd = tools::command(Tool::Ffprobe);
+            cmd.args([
+                "-select_streams",
+                stream,
+                "-show_entries",
+                fields,
+                "-of",
+                "compact=p=0:nk=0",
+                "-o",
+            ])
+            .arg(&output);
+            tools::input(
+                &mut cmd,
+                if stream == "a:0" { AUDIO } else { tools::VIDEO },
+                path,
+                op,
+            )?;
+            r.run(op, LocalStage::Probe, Tool::Ffprobe, cmd, 0).await?;
+            let file = tokio::fs::File::open(&output)
+                .await
+                .map_err(|e| io_error(op, LocalStage::Probe, e))?;
+            let mut lines = tokio::io::BufReader::new(file).lines();
+            while let Some(line) = lines
+                .next_line()
+                .await
+                .map_err(|e| io_error(op, LocalStage::Probe, e))?
+            {
+                if !line.is_empty() {
+                    visit(&line)?;
+                }
+            }
+            Ok(())
+        },
+    )
+    .await
+}
+fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    line.split('|')
+        .filter_map(|s| s.split_once('='))
+        .find_map(|(k, v)| (k == name && v != "N/A").then_some(v))
+}
+/// Count decoded audio samples and round once into the requested timebase.
+async fn samples(r: &impl Runner, req: CountAudioSamples<'_>) -> Result<u64, MediaError> {
+    const OP: &str = "count_audio_samples";
+    if req.at_rate_hz == 0 {
+        return Err(
+            LocalMediaDiagnostic::new(LocalStage::Validation, LocalIssue::InvalidRequest)
+                .error(OP, "sample rate must be positive"),
+        );
+    }
+    let rate = metadata(r, req.input, OP)
+        .await?
+        .audio()
+        .and_then(|s| s.sample_rate_hz)
+        .filter(|v| *v > 0)
+        .ok_or_else(|| bad(OP, "missing positive sample rate"))?;
+    let mut count = 0u64;
+    frames(r, OP, req.input, "a:0", "frame=nb_samples", |line| {
+        let n = field(line, "nb_samples")
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(|| bad(OP, "missing decoded sample count"))?;
+        count = count
+            .checked_add(n)
+            .ok_or_else(|| bad(OP, "sample count overflow"))?;
+        Ok(())
+    })
+    .await?;
+    let n =
+        (u128::from(count) * u128::from(req.at_rate_hz) + u128::from(rate / 2)) / u128::from(rate);
+    u64::try_from(n)
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| bad(OP, "empty or overflowing sample count"))
+}
+/// Fold timestamps in display order, using the mean interval when the last frame lacks duration.
+pub(super) async fn timing(
+    r: &impl Runner,
+    req: MeasurePictureTiming<'_>,
+    op: &'static str,
+) -> Result<PictureTiming, MediaError> {
+    let (mut first, mut last, mut tail, mut count) = (None, None, None, 0u64);
+    frames(
+        r,
+        op,
+        req.input,
+        "V:0",
+        "frame=best_effort_timestamp_time,duration_time,pkt_duration_time",
+        |line| {
+            let t = micros(
+                field(line, "best_effort_timestamp_time")
+                    .ok_or_else(|| bad(op, "missing picture timestamp"))?,
+                op,
+            )?;
+            if last.is_some_and(|l| l > t) {
+                return Err(bad(op, "non-monotonic picture timestamps"));
+            }
+            first.get_or_insert(t);
+            last = Some(t);
+            count += 1;
+            tail = field(line, "duration_time")
+                .or_else(|| field(line, "pkt_duration_time"))
+                .map(|s| micros(s, op))
+                .transpose()?
+                .filter(|v| *v > 0);
+            Ok(())
+        },
+    )
+    .await?;
+    let span = last
+        .zip(first)
+        .and_then(|(a, b)| a.checked_sub(b))
+        .ok_or_else(|| bad(op, "empty or overflowing picture timeline"))? as u64;
+    let interval = if count > 1 {
+        ((u128::from(span) + u128::from((count - 1) / 2)) / u128::from(count - 1)) as u64
+    } else {
+        tail.unwrap_or(0) as u64
+    };
+    if interval == 0 {
+        return Err(bad(op, "missing positive frame interval"));
+    }
+    let total = span
+        .checked_add(tail.map_or(interval, |n| n as u64))
+        .ok_or_else(|| bad(op, "picture duration overflow"))?;
+    Ok(PictureTiming {
+        duration: Duration::from_micros(total),
+        average_frame_interval: Duration::from_micros(interval),
+    })
+}
+/// Obtain the selected picture's native clock and its declared endpoint when available.
+async fn picture_clock(
+    r: &impl Runner,
+    op: &'static str,
+    path: &Path,
+    at: Duration,
+) -> Result<(i128, Option<i128>), MediaError> {
+    let mut cmd = tools::command(Tool::Ffprobe);
+    cmd.args([
+        "-select_streams",
+        "V:0",
+        "-show_entries",
+        "stream=time_base,start_pts,duration_ts",
+        "-of",
+        "compact=p=0:nk=0",
+    ]);
+    tools::input(&mut cmd, tools::VIDEO, path, op)?;
+    let bytes = r
+        .run(op, LocalStage::Probe, Tool::Ffprobe, cmd, 4096)
+        .await?;
+    let record = std::str::from_utf8(&bytes)
+        .map_err(|_| bad(op, "invalid picture stream record"))?
+        .trim();
+    let clock = field(record, "time_base")
+        .and_then(|s| s.split_once('/'))
+        .and_then(|(n, d)| n.parse::<u32>().ok().zip(d.parse::<u32>().ok()))
+        .filter(|(n, d)| *n > 0 && *d > 0)
+        .ok_or_else(|| bad(op, "missing positive picture time base"))?;
+    let ticks = at.as_nanos() * u128::from(clock.1) / (1_000_000_000 * u128::from(clock.0));
+    let number = |key| {
+        field(record, key)
+            .map(str::parse::<i64>)
+            .transpose()
+            .map_err(|_| bad(op, "invalid picture stream timing"))
+    };
+    let end = number("start_pts")?
+        .zip(number("duration_ts")?)
+        .filter(|(_, d)| *d > 0)
+        .map(|(start, d)| i128::from(start) + i128::from(d));
+    Ok((ticks as i128, end))
+}
+
+/// Find the frame displayed at an offset from the first picture, including holds in variable-rate video.
+/// Compare integer ticks so an exact frame boundary selects its new frame.
+pub(super) async fn frame_at(
+    r: &impl Runner,
+    op: &'static str,
+    path: &Path,
+    at: Duration,
+) -> Result<u64, MediaError> {
+    let (offset, stream_end) = picture_clock(r, op, path, at).await?;
+    let (mut first, mut last, mut tail, mut selected, mut count) = (None, None, None, 0, 0u64);
+    frames(
+        r,
+        op,
+        path,
+        "V:0",
+        "frame=best_effort_timestamp,duration,pkt_duration",
+        |line| {
+            let pts = field(line, "best_effort_timestamp")
+                .and_then(|s| s.parse::<i64>().ok())
+                .map(i128::from)
+                .ok_or_else(|| bad(op, "missing displayed frame timestamp"))?;
+            if last.is_some_and(|prev| prev > pts) {
+                return Err(bad(op, "non-monotonic picture timestamps"));
+            }
+            let start = *first.get_or_insert(pts);
+            if pts - start <= offset {
+                selected = count;
+            }
+            last = Some(pts);
+            tail = field(line, "duration")
+                .or_else(|| field(line, "pkt_duration"))
+                .map(str::parse::<i64>)
+                .transpose()
+                .map_err(|_| bad(op, "invalid displayed frame duration"))?
+                .filter(|d| *d > 0);
+            count += 1;
+            Ok(())
+        },
+    )
+    .await?;
+    let (start, last) = first
+        .zip(last)
+        .ok_or_else(|| bad(op, "no displayed video frames"))?;
+    let target = start + offset;
+    if target > last {
+        let end = tail
+            .map(|d| last + i128::from(d))
+            .into_iter()
+            .chain(stream_end)
+            .filter(|e| *e > last)
+            .min()
+            .ok_or_else(|| bad(op, "cannot establish the end of the last displayed frame"))?;
+        if target >= end {
+            return Err(super::image::invalid(
+                op,
+                "thumbnail timestamp is outside the displayed picture timeline",
+            ));
+        }
+    }
+    Ok(selected)
+}
+
+/// Decode required streams, after checking any fixed codec and container constraints.
 pub(super) async fn verify(
     r: &impl Runner,
     op: &'static str,
@@ -257,3 +619,7 @@ pub(super) async fn verify_size(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "tests/probe_tools.rs"]
+mod tests;

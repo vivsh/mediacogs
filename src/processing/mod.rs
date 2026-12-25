@@ -14,19 +14,12 @@ mod still;
 mod still_codec;
 mod text_effects;
 mod text_layout;
-
-pub use blend::Blend;
-pub use canvas::Canvas;
-pub use client::{ExecuteLocal, LocalRequest};
-pub use diagnostic::{LocalIssue, LocalMediaDiagnostic, LocalStage, Tool};
-pub use image::{Fit, Framing, Rect, RenderImage};
-pub use image_processor::{ImageEncoding, ImageInput, ImageOutput, ImageProcessor};
-pub use layer::{Anchor, Font, Gradient, Layer, Size};
-pub use probe::{MediaInfo, MediaProfile, ProbeMedia, StreamInfo, StreamKind, ValidateMedia};
-pub use render_text::{FontStyle, MeasureText, RenderText, TextBox, TextOverflow};
+mod thumbnail;
 
 #[cfg(feature = "ffmpeg")]
 mod audio;
+#[cfg(feature = "ffmpeg")]
+mod last_frame;
 #[cfg(feature = "ffmpeg")]
 mod probe_tools;
 #[cfg(feature = "ffmpeg")]
@@ -46,12 +39,32 @@ mod video_composition;
 #[cfg(feature = "ffmpeg")]
 mod video_edits;
 #[cfg(feature = "ffmpeg")]
-pub use processor::{MediaProcessor, MediaProcessorOptions, ToolSource};
+mod video_thumbnail;
+
+pub use blend::Blend;
+pub use canvas::Canvas;
+pub use client::{ExecuteLocal, LocalRequest};
+pub use diagnostic::{LocalIssue, LocalMediaDiagnostic, LocalStage, Tool};
+pub use image::{Fit, Framing, Rect, RenderImage};
+pub use image_processor::{ImageEncoding, ImageInput, ImageOutput, ImageProcessor};
+pub use layer::{Anchor, Font, Gradient, Layer, Size};
+pub use probe::{MediaInfo, MediaProfile, ProbeMedia, StreamInfo, StreamKind, ValidateMedia};
+pub use render_text::{FontStyle, MeasureText, RenderText, TextBox, TextOverflow};
+pub use thumbnail::ImageThumbnail;
 #[cfg(feature = "ffmpeg")]
-pub use render_video::{Clip, ClipTiming, RenderVideo, VideoAudio};
-#[cfg(feature = "ffmpeg")]
-pub use video_audio::{AudioPlacement, GainRamp};
-#[cfg(feature = "ffmpeg")]
-pub use video_edits::{Effect, Transition};
+pub use {
+    audio::{AudibleSpan, DetectAudibleSpan, MixAudio, MixTrack},
+    last_frame::ExtractLastFrame,
+    probe_tools::{
+        AudioDuration, CountAudioSamples, DurationBasis, MeasurePictureTiming, PictureTiming,
+    },
+    processor::{MediaProcessor, MediaProcessorOptions, ToolSource},
+    render_video::{Clip, ClipTiming, RenderVideo, VideoAudio},
+    video::{AudioMux, AudioOverrun, CopyVideoStream, TrimVideo, TrimVideoFrames},
+    video_audio::{AudioPlacement, GainRamp},
+    video_edits::{Effect, Transition},
+    video_thumbnail::VideoThumbnail,
+};
+
 #[cfg(feature = "testing")]
 pub(crate) use {diagnostic::io_error, publish::render as publish_fixture};

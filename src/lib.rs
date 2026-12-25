@@ -1,5 +1,7 @@
-//! Deterministic native still rendering and optional local FFmpeg composition.
+#![doc = include_str!("../README.md")]
 mod body;
+#[cfg(feature = "downloads")]
+pub mod downloads;
 mod error;
 mod processing;
 mod redact;

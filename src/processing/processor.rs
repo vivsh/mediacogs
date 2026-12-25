@@ -139,3 +139,7 @@ fn executable_candidate(path: &Path, system: bool) -> std::io::Result<Option<Pat
     let _ = system;
     std::fs::canonicalize(path).map(Some)
 }
+
+#[cfg(all(test, unix))]
+#[path = "tests/processor.rs"]
+mod tests;

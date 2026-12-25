@@ -73,3 +73,7 @@ pub(super) fn composite(mode: Blend, base: &mut RgbaImage, layer: &RgbaImage, x:
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/blend.rs"]
+mod tests;

@@ -11,8 +11,13 @@ publish = false
 default = ["ffmpeg"]
 ffmpeg = ["tokio/process", "dep:rustix", "tokio/macros", "dep:serde"]
 testing = ["tokio/time"]
+downloads = ["dep:reqwest", "dep:sha2", "dep:tar", "dep:lzma-rust2", "dep:rustix"]
 
 [dependencies]
+reqwest = { version = "0.13.2", optional = true }
+sha2 = { version = "0.10", optional = true }
+tar = { version = "0.4.46", default-features = false, optional = true }
+lzma-rust2 = { version = "0.15.8", default-features = false, features = ["std", "xz"], optional = true }
 cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
 scopeguard = "1.2"
 tempfile = "3"
@@ -28,6 +33,7 @@ thiserror = "2"
 tracing = "0.1"
 
 [dev-dependencies]
+base64 = "0.22"
 tokio = { version = "1", features = ["rt", "macros", "time", "test-util"] }
 
 [target.'cfg(unix)'.dependencies]

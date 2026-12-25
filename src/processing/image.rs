@@ -175,7 +175,6 @@ pub(super) fn still_size(canvas: Canvas, op: &'static str) -> Result<(u32, u32),
         .map_err(|e| super::still_codec::failure(op, LocalStage::Validation, None, e))?;
     Ok((w, h))
 }
-#[cfg(feature = "ffmpeg")]
 /// Check thumbnail and video bounds, including even video dimensions required by the pixel format.
 pub(super) fn size(
     canvas: Canvas,

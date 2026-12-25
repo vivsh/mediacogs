@@ -13,6 +13,8 @@ pub enum ErrorKind {
     InvalidResponse,
     /// Malformed metadata.
     Deserialize,
+    /// Failure to retrieve a pinned package over HTTPS.
+    Transport,
     /// A bounded resource was exceeded.
     OutputLimitReached,
     /// Other filesystem or runtime error.
@@ -46,6 +48,12 @@ impl MediaError {
                 source: None,
             }),
         }
+    }
+
+    #[cfg(feature = "downloads")]
+    pub(crate) fn with_operation(mut self, operation: &'static str) -> Self {
+        self.inner.operation = Some(operation);
+        self
     }
 
     /// Appends a cause without discarding any existing cause chain.
