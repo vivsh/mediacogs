@@ -9,12 +9,14 @@ pub(crate) mod private {
 }
 
 /// An operation whose result is determined by its request type.
-pub trait LocalRequest: private::Sealed + Send {
+pub trait Request: private::Sealed + Send {
     /// Value returned after successful validation and execution.
     type Output: Send;
+    /// Identifies the operation in diagnostics and scripted expectations.
+    const OPERATION: &'static str;
 }
 /// Typed execution boundary for clients and consumer-owned mocks.
-pub trait ExecuteLocal<R: LocalRequest>: Sync {
+pub trait Execute<R: Request>: Sync {
     /// Runs one operation to completion or returns its diagnostic.
     fn execute(&self, request: R) -> impl Future<Output = Result<R::Output, MediaError>> + Send;
 }

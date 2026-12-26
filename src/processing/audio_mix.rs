@@ -32,6 +32,11 @@ impl AudioTime {
         Ok(n as u64)
     }
 }
+/// Expresses an exact boundary on the 48 kHz clock.
+pub const fn samples(n: u64) -> AudioTime {
+    AudioTime::Samples(n)
+}
+
 /// Finite source repetition. Period and selection have different trim order.
 #[derive(Clone, Copy, Debug)]
 pub enum AudioLoop {
@@ -152,23 +157,23 @@ pub enum AudioEffect<'a> {
 #[derive(Clone, Debug)]
 pub struct AudioClip<'a> {
     /// Source path.
-    pub input: &'a Path,
+    pub(super) input: &'a Path,
     /// Exact selection, ending before the given boundary.
-    pub trim: Option<Range<AudioTime>>,
+    pub(super) trim: Option<Range<AudioTime>>,
     /// Optional loop instruction.
-    pub repeat: Option<AudioLoop>,
+    pub(super) repeat: Option<AudioLoop>,
     /// Upper bound that accepts an earlier end of file.
-    pub max_duration: Option<AudioTime>,
+    pub(super) limit: Option<AudioTime>,
     /// Initial gain in dB.
-    pub gain_db: f32,
+    pub(super) gain_db: f32,
     /// Local entry fade.
-    pub fade_in: AudioTime,
+    pub(super) fade_in: AudioTime,
     /// Local exit fade.
-    pub fade_out: AudioTime,
+    pub(super) fade_out: AudioTime,
     /// Ordered automation relative to playback start.
-    pub ramps: Vec<GainRamp>,
+    pub(super) ramps: Vec<GainRamp>,
     /// Filters before gain and fades.
-    pub effects: Vec<AudioEffect<'a>>,
+    pub(super) effects: Vec<AudioEffect<'a>>,
 }
 impl<'a> From<&'a Path> for AudioClip<'a> {
     fn from(p: &'a Path) -> Self {
@@ -181,13 +186,50 @@ impl<'a> From<&'a PathBuf> for AudioClip<'a> {
     }
 }
 impl<'a> AudioClip<'a> {
+    /// Returns the source path.
+    pub fn input(&self) -> &'a Path {
+        self.input
+    }
+    /// Returns the exact source selection.
+    pub fn get_trim(&self) -> Option<&Range<AudioTime>> {
+        self.trim.as_ref()
+    }
+    /// Returns the repetition policy.
+    pub fn repeat(&self) -> Option<AudioLoop> {
+        self.repeat
+    }
+    /// Returns the duration cap.
+    pub fn get_limit(&self) -> Option<AudioTime> {
+        self.limit
+    }
+    /// Returns the initial gain in dB.
+    pub fn get_gain_db(&self) -> f32 {
+        self.gain_db
+    }
+    /// Returns the entry fade.
+    pub fn get_fade_in(&self) -> AudioTime {
+        self.fade_in
+    }
+    /// Returns the exit fade.
+    pub fn get_fade_out(&self) -> AudioTime {
+        self.fade_out
+    }
+    /// Returns the gain ramps.
+    pub fn ramps(&self) -> &[GainRamp] {
+        &self.ramps
+    }
+    /// Returns the ordered effects.
+    pub fn effects(&self) -> &[AudioEffect<'a>] {
+        &self.effects
+    }
+
     /// Select the whole local recording at unity gain.
-    pub fn new(input: &'a Path) -> Self {
+    pub fn new(input: &'a (impl AsRef<Path> + ?Sized)) -> Self {
         Self {
-            input,
+            input: input.as_ref(),
             trim: None,
             repeat: None,
-            max_duration: None,
+            limit: None,
             gain_db: 0.,
             fade_in: AudioTime::Samples(0),
             fade_out: AudioTime::Samples(0),
@@ -196,27 +238,30 @@ impl<'a> AudioClip<'a> {
         }
     }
     /// Require this exact half-open selection.
-    pub fn with_trim<T: Into<AudioTime>>(mut self, range: Range<T>) -> Self {
+    pub fn trim<T: Into<AudioTime>>(mut self, range: Range<T>) -> Self {
         self.trim = Some(range.start.into()..range.end.into());
         self
     }
     /// Cap the selected audio, accepting an earlier EOF.
-    pub fn with_max_duration(mut self, d: impl Into<AudioTime>) -> Self {
-        self.max_duration = Some(d.into());
+    #[must_use]
+    pub fn limit(mut self, d: impl Into<AudioTime>) -> Self {
+        self.limit = Some(d.into());
         self
     }
     /// Repeat a verified prefix before applying the required trim.
-    pub fn with_loop_period(mut self, d: impl Into<AudioTime>) -> Self {
+    #[must_use]
+    pub fn repeat_prefix(mut self, d: impl Into<AudioTime>) -> Self {
         self.repeat = Some(AudioLoop::First(d.into()));
         self
     }
     /// Repeat the selection for a finite duration.
-    pub fn with_loop_for(mut self, d: impl Into<AudioTime>) -> Self {
+    #[must_use]
+    pub fn loop_for(mut self, d: impl Into<AudioTime>) -> Self {
         self.repeat = Some(AudioLoop::Selected(d.into()));
         self
     }
     /// Repeat the selected audio with a linear overlap.
-    pub fn with_seamless_loop(
+    pub fn seamless_loop(
         mut self,
         duration: impl Into<AudioTime>,
         overlap: impl Into<AudioTime>,
@@ -228,27 +273,32 @@ impl<'a> AudioClip<'a> {
         self
     }
     /// Set initial gain from -96 to 24 dB.
-    pub fn with_gain_db(mut self, db: f32) -> Self {
+    #[must_use]
+    pub fn gain_db(mut self, db: f32) -> Self {
         self.gain_db = db;
         self
     }
     /// Fade from silence.
-    pub fn with_fade_in(mut self, d: impl Into<AudioTime>) -> Self {
+    #[must_use]
+    pub fn fade_in(mut self, d: impl Into<AudioTime>) -> Self {
         self.fade_in = d.into();
         self
     }
     /// Fade to silence.
-    pub fn with_fade_out(mut self, d: impl Into<AudioTime>) -> Self {
+    #[must_use]
+    pub fn fade_out(mut self, d: impl Into<AudioTime>) -> Self {
         self.fade_out = d.into();
         self
     }
     /// Add one ordered gain change.
-    pub fn with_gain_ramp(mut self, ramp: GainRamp) -> Self {
+    #[must_use]
+    pub fn gain_ramp(mut self, ramp: GainRamp) -> Self {
         self.ramps.push(ramp);
         self
     }
     /// Append a filter in signal order.
-    pub fn with_effect(mut self, fx: AudioEffect<'a>) -> Self {
+    #[must_use]
+    pub fn effect(mut self, fx: AudioEffect<'a>) -> Self {
         self.effects.push(fx);
         self
     }
@@ -256,53 +306,87 @@ impl<'a> AudioClip<'a> {
 /// Reusable sound instructions. Default starts with no sequential sources.
 #[derive(Clone, Debug, Default)]
 pub struct AudioMix<'a> {
-    pub(super) clips: Vec<AudioClip<'a>>,
+    pub(super) sequence: Vec<(Option<AudioTransition>, AudioClip<'a>)>,
     pub(super) placements: Vec<(AudioTime, AudioClip<'a>)>,
-    pub(super) transitions: Vec<(usize, AudioTransition)>,
     pub(super) effects: Vec<AudioEffect<'a>>,
 }
-impl<'a> AudioMix<'a> {
-    /// Join sounds in order. Additional positioned sounds play in parallel.
-    pub fn new(clips: impl IntoIterator<Item = impl Into<AudioClip<'a>>>) -> Self {
+impl<'a, C: Into<AudioClip<'a>>> FromIterator<C> for AudioMix<'a> {
+    fn from_iter<T: IntoIterator<Item = C>>(clips: T) -> Self {
         Self {
-            clips: clips.into_iter().map(Into::into).collect(),
+            sequence: clips.into_iter().map(|clip| (None, clip.into())).collect(),
             ..Self::default()
         }
     }
-    /// Add one independent sound at a position on the final clock.
-    pub fn with_clip_at(
-        mut self,
-        time: impl Into<AudioTime>,
-        clip: impl Into<AudioClip<'a>>,
-    ) -> Self {
+}
+impl<'a> AudioMix<'a> {
+    /// Starts an empty sequence. Add sequential or positioned sources before rendering.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends a sequential sound with a straight cut.
+    #[must_use]
+    pub fn append(mut self, clip: impl Into<AudioClip<'a>>) -> Self {
+        self.sequence.push((None, clip.into()));
+        self
+    }
+
+    /// Appends a sound overlapping the preceding clip. A missing preceding clip fails execution.
+    #[must_use]
+    pub fn join(mut self, transition: AudioTransition, clip: impl Into<AudioClip<'a>>) -> Self {
+        self.sequence.push((Some(transition), clip.into()));
+        self
+    }
+
+    /// Adds an independent sound on the output clock.
+    #[must_use]
+    pub fn place(mut self, time: impl Into<AudioTime>, clip: impl Into<AudioClip<'a>>) -> Self {
         self.placements.push((time.into(), clip.into()));
         self
     }
-    /// Set one overlap between sequential clips at a zero-based boundary.
-    pub fn with_transition_after(mut self, index: usize, t: AudioTransition) -> Self {
-        self.transitions.push((index, t));
-        self
-    }
-    /// Process this mix before combining with embedded video sound.
-    pub fn with_effect(mut self, fx: AudioEffect<'a>) -> Self {
+
+    /// Processes the mix before combining it with embedded movie audio.
+    #[must_use]
+    pub fn effect(mut self, fx: AudioEffect<'a>) -> Self {
         self.effects.push(fx);
         self
     }
-    /// Inspect sequential sounds.
-    pub fn clips(&self) -> &[AudioClip<'a>] {
-        &self.clips
+
+    /// Borrows each incoming join and its clip in sequence order.
+    pub fn sequence(&self) -> &[(Option<AudioTransition>, AudioClip<'a>)] {
+        &self.sequence
     }
-    /// Inspect parallel sounds in insertion order.
+    /// Borrows positioned sounds in insertion order.
     pub fn placements(&self) -> &[(AudioTime, AudioClip<'a>)] {
         &self.placements
     }
-    /// Inspect the ordered filters.
+    /// Borrows the ordered mix effects.
     pub fn effects(&self) -> &[AudioEffect<'a>] {
         &self.effects
     }
-    /// Inspect boundary instructions.
-    pub fn transitions(&self) -> &[(usize, AudioTransition)] {
-        &self.transitions
+
+    /// Exports this mix as PCM24 stereo WAV to a new file.
+    #[must_use]
+    pub fn wav<'r>(&'r self, path: &'r (impl AsRef<Path> + ?Sized)) -> RenderAudio<'r> {
+        RenderAudio {
+            mix: self,
+            output: path.as_ref(),
+            encoding: AudioEncoding::WavPcm24,
+        }
+    }
+
+    /// Exports this mix as stereo MP3. Execution validates the bitrate in kbps.
+    #[must_use]
+    pub fn mp3<'r>(
+        &'r self,
+        path: &'r (impl AsRef<Path> + ?Sized),
+        bitrate_kbps: u16,
+    ) -> RenderAudio<'r> {
+        RenderAudio {
+            mix: self,
+            output: path.as_ref(),
+            encoding: AudioEncoding::Mp3 { bitrate_kbps },
+        }
     }
 }
 /// Standalone output independent of filename extension.
@@ -320,63 +404,62 @@ pub enum AudioEncoding {
 /// Render a borrowed mix to a new file.
 #[derive(Debug, Clone)]
 pub struct RenderAudio<'a> {
-    /// Shared composition.
-    pub mix: &'a AudioMix<'a>,
-    /// New destination.
-    pub output: &'a Path,
-    /// Output format.
-    pub encoding: AudioEncoding,
+    pub(super) mix: &'a AudioMix<'a>,
+    pub(super) output: &'a Path,
+    pub(super) encoding: AudioEncoding,
 }
 impl<'a> RenderAudio<'a> {
-    /// Create a peak-limited PCM24 render.
-    pub fn new(mix: &'a AudioMix<'a>, output: &'a Path) -> Self {
-        Self {
-            mix,
-            output,
-            encoding: AudioEncoding::default(),
-        }
+    /// Borrows the shared composition.
+    pub fn mix(&self) -> &'a AudioMix<'a> {
+        self.mix
     }
-    /// Set the output encoding.
-    pub fn with_encoding(mut self, encoding: AudioEncoding) -> Self {
-        self.encoding = encoding;
-        self
+    /// Returns the new destination.
+    pub fn output(&self) -> &'a Path {
+        self.output
+    }
+    /// Returns the delivery profile.
+    pub fn encoding(&self) -> AudioEncoding {
+        self.encoding
     }
 }
 /// Gain change measured from the start of a placement.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct GainRamp {
-    /// Placement-relative start.
-    pub start_sample: u64,
-    /// Ramp length, zero for a step.
-    pub duration_samples: u64,
-    /// Initial gain.
-    pub from_db: f32,
-    /// Final gain.
-    pub to_db: f32,
+    pub(super) start: AudioTime,
+    pub(super) duration: AudioTime,
+    pub(super) from_db: f32,
+    pub(super) to_db: f32,
 }
 impl GainRamp {
-    /// Convert placement-relative times with nearest-sample rounding.
-    pub fn from_durations(
-        start: Duration,
-        length: Duration,
+    /// Constructs a clip-relative ramp. Zero duration makes a step. Times are checked on execution.
+    pub fn new(
+        start: impl Into<AudioTime>,
+        duration: impl Into<AudioTime>,
         from_db: f32,
         to_db: f32,
-    ) -> Result<Self, MediaError> {
-        Ok(Self::new(
-            AudioTime::from(start).resolve("gain_ramp")?,
-            AudioTime::from(length).resolve("gain_ramp")?,
-            from_db,
-            to_db,
-        ))
-    }
-    /// Construct a step or ramp on the 48 kHz clock.
-    pub fn new(start_sample: u64, duration_samples: u64, from_db: f32, to_db: f32) -> Self {
+    ) -> Self {
         Self {
-            start_sample,
-            duration_samples,
+            start: start.into(),
+            duration: duration.into(),
             from_db,
             to_db,
         }
+    }
+    /// Returns the start on the clip clock.
+    pub fn start(&self) -> AudioTime {
+        self.start
+    }
+    /// Returns the requested ramp duration.
+    pub fn duration(&self) -> AudioTime {
+        self.duration
+    }
+    /// Returns the initial gain in dB.
+    pub fn from_db(&self) -> f32 {
+        self.from_db
+    }
+    /// Returns the final gain in dB.
+    pub fn to_db(&self) -> f32 {
+        self.to_db
     }
 }

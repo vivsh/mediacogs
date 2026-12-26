@@ -1,7 +1,7 @@
 use super::still_codec;
 #[cfg(feature = "ffmpeg")]
 use super::{
-    ImageInput, LocalIssue, LocalMediaDiagnostic, LocalStage, MediaProcessor, Tool,
+    Diagnostic, ImageInput, Issue, MediaProcessor, Stage, Tool,
     diagnostic::io_error,
     tools::{self, Runner},
 };
@@ -13,7 +13,7 @@ use std::io::{self, Read, Seek};
 use std::{
     fs::File,
     io::{BufReader, Cursor},
-    path::PathBuf,
+    path::Path,
 };
 /// Inspect the primary JPEG's frame header, skipping complete metadata segments and thumbnails.
 pub(super) fn dimensions(mut reader: impl Read + Seek) -> ImageResult<Option<(u32, u32)>> {
@@ -84,23 +84,21 @@ fn frame_dimensions(reader: &mut impl Read) -> ImageResult<(u32, u32)> {
     }
     Ok((u32::from(width), u32::from(height)))
 }
-#[cfg(feature = "ffmpeg")]
-const OP: &str = "decode_lossless_jpeg";
 
 #[cfg(feature = "ffmpeg")]
-/// Decode only SOF3 into a caller-local temporary PNG, enforcing the still raster limit first.
+/// Decode only SOF3 using a verified, execution-local PNG.
 pub(super) async fn normalize(
     processor: &MediaProcessor,
     input: ImageInput<'_>,
     input_index: usize,
-) -> Result<Option<(tempfile::TempDir, PathBuf)>, MediaError> {
+    op: &'static str,
+) -> Result<Option<(image::RgbaImage, f64)>, MediaError> {
     let size = match input {
-        ImageInput::Buffer(bytes) => dimensions(Cursor::new(bytes)).map_err(|err| {
-            still_codec::failure(OP, LocalStage::Validation, Some(input_index), err)
-        })?,
+        ImageInput::Buffer(bytes) => dimensions(Cursor::new(bytes))
+            .map_err(|err| still_codec::failure(op, Stage::Validation, Some(input_index), err))?,
         ImageInput::File(path) => {
             let path = path.to_owned();
-            still_codec::blocking(OP, LocalStage::Validation, Some(input_index), move || {
+            still_codec::blocking(op, Stage::Validation, Some(input_index), move || {
                 dimensions(BufReader::new(File::open(path)?))
             })
             .await?
@@ -109,10 +107,16 @@ pub(super) async fn normalize(
     let Some((w, h)) = size else {
         return Ok(None);
     };
-    decode(processor, input, w, h)
-        .await
-        .map(Some)
-        .map_err(|err| err.with_local_input_index(input_index))
+    tools::staged(
+        op,
+        None,
+        Stage::Render,
+        "Lossless JPEG decoded",
+        async |dir| decode(processor, input, (w, h), dir, input_index, op).await,
+    )
+    .await
+    .map(Some)
+    .map_err(|err| err.with_local_input_index(input_index))
 }
 
 #[cfg(feature = "ffmpeg")]
@@ -120,19 +124,16 @@ pub(super) async fn normalize(
 async fn decode(
     processor: &MediaProcessor,
     input: ImageInput<'_>,
-    w: u32,
-    h: u32,
-) -> Result<(tempfile::TempDir, PathBuf), MediaError> {
-    let io = |err| io_error(OP, LocalStage::Render, err);
-    still_codec::buffer_limit(w, h, 4).map_err(|_| {
-        LocalMediaDiagnostic::new(LocalStage::Render, LocalIssue::OutputLimit)
-            .error(OP, "JPEG exceeds raster limit")
+    size: (u32, u32),
+    dir: &Path,
+    input_index: usize,
+    op: &'static str,
+) -> Result<(image::RgbaImage, f64), MediaError> {
+    let io = |err| io_error(op, Stage::Render, err);
+    still_codec::buffer_limit(size.0, size.1, 4).map_err(|_| {
+        Diagnostic::new(Stage::Render, Issue::OutputLimit).error(op, "JPEG exceeds raster limit")
     })?;
-    let dir = tokio::task::spawn_blocking(tempfile::tempdir)
-        .await
-        .map_err(|err| io(std::io::Error::other(err)))?
-        .map_err(io)?;
-    let staged = dir.path().join("input.jpg");
+    let staged = dir.join("input.jpg");
     let source = match input {
         ImageInput::File(path) => path,
         ImageInput::Buffer(bytes) => {
@@ -141,18 +142,18 @@ async fn decode(
         }
     };
     let original = source.to_path_buf();
-    still_codec::blocking(OP, LocalStage::Validation, None, move || {
+    still_codec::blocking(op, Stage::Validation, None, move || {
         still_codec::jpeg_aspect(&mut BufReader::new(File::open(original)?)).map(|_| ())
     })
     .await?;
-    let png = dir.path().join("decoded.png");
+    let png = dir.join("decoded.png");
     let mut cmd = tools::command(Tool::Ffmpeg);
     cmd.args(["-err_detect", "explode", "-noautorotate"]);
     // FFmpeg checks its aligned decoder surface against max_pixels, including row padding.
     if let Some(bytes) = image::Limits::default().max_alloc {
         cmd.arg("-max_pixels").arg((bytes / 4).to_string());
     }
-    tools::input(&mut cmd, "jpeg_pipe", source, OP)?;
+    tools::input(&mut cmd, "jpeg_pipe", source, op)?;
     cmd.args([
         "-map",
         "0:v:0",
@@ -167,8 +168,26 @@ async fn decode(
     ])
     .arg(&png);
     processor
-        .run(OP, LocalStage::Render, Tool::Ffmpeg, cmd, 0)
+        .run(op, Stage::Render, Tool::Ffmpeg, cmd, 0)
         .await?;
-    still_codec::verify_file(OP, &png, image::ImageFormat::Png, (w, h)).await?;
-    Ok((dir, png))
+    let raster = still_codec::decode(
+        op,
+        Stage::Verification,
+        input_index,
+        png.as_path().into(),
+        Some(ImageFormat::Png),
+    )
+    .await?;
+    let actual = raster.0.dimensions();
+    if actual != size {
+        return Err(Diagnostic::new(
+            Stage::Verification,
+            Issue::SizeMismatch {
+                expected: crate::Canvas::new(size.0, size.1),
+                actual: crate::Canvas::new(actual.0, actual.1),
+            },
+        )
+        .error(op, "Lossless JPEG dimensions changed during decoding"));
+    }
+    Ok(raster)
 }

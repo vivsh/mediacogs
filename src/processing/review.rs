@@ -6,26 +6,44 @@ use std::path::Path;
 #[derive(Debug)]
 pub struct ExtractFrames<'a> {
     /// Local footage.
-    pub input: &'a Path,
+    pub(super) input: &'a Path,
     /// Sorted unique positions.
-    pub frames: &'a [u32],
+    pub(super) frames: &'a [u32],
     /// Positive normalized cadence.
-    pub fps: u32,
+    pub(super) fps: u32,
     /// Directory that must not exist.
-    pub output: &'a Path,
+    pub(super) directory: &'a Path,
 }
 impl<'a> ExtractFrames<'a> {
+    /// Returns the requested input.
+    pub fn input(&self) -> &'a Path {
+        self.input
+    }
+    /// Returns the requested frames.
+    pub fn frames(&self) -> &'a [u32] {
+        self.frames
+    }
+    /// Returns the requested fps.
+    pub fn get_fps(&self) -> u32 {
+        self.fps
+    }
+    /// Returns the requested directory.
+    pub fn directory(&self) -> &'a Path {
+        self.directory
+    }
+
     /// Select zero-based positions at 24 fps by default.
-    pub fn new(input: &'a Path, frames: &'a [u32], output: &'a Path) -> Self {
+    pub fn new(input: &'a Path, frames: &'a [u32], directory: &'a Path) -> Self {
         Self {
             input,
             frames,
-            output,
+            directory,
             fps: 24,
         }
     }
     /// Specify the cadence for interpreting indices.
-    pub fn with_fps(mut self, fps: u32) -> Self {
+    #[must_use]
+    pub fn fps(mut self, fps: u32) -> Self {
         self.fps = fps;
         self
     }
@@ -51,16 +69,16 @@ pub(super) async fn verify(
     n: u64,
     canvas: Canvas,
 ) -> Result<(), MediaError> {
-    let io = |e| io_error(op, LocalStage::Verification, e);
+    let io = |e| io_error(op, Stage::Verification, e);
     let mut files = tokio::fs::read_dir(path).await.map_err(io)?;
     let mut actual = 0;
     while files.next_entry().await.map_err(io)?.is_some() {
         actual += 1
     }
     if actual != n {
-        return Err(LocalMediaDiagnostic::new(
-            LocalStage::Verification,
-            LocalIssue::FrameCountMismatch {
+        return Err(Diagnostic::new(
+            Stage::Verification,
+            Issue::FrameCountMismatch {
                 expected: n,
                 actual,
             },
@@ -91,102 +109,137 @@ fn select(indices: &[impl std::fmt::Display]) -> String {
     format!("({}+{})", select(&indices[..mid]), select(&indices[mid..]))
 }
 impl private::Sealed for ExtractFrames<'_> {}
-impl LocalRequest for ExtractFrames<'_> {
+impl Request for ExtractFrames<'_> {
     type Output = ();
+    const OPERATION: &'static str = "extract_frames";
 }
-impl ExecuteLocal<ExtractFrames<'_>> for MediaProcessor {
+impl Execute<ExtractFrames<'_>> for MediaProcessor {
     async fn execute(&self, r: ExtractFrames<'_>) -> Result<(), MediaError> {
-        let op = "extract_frames";
-        if r.frames.is_empty()
-            || r.frames.windows(2).any(|p| p[0] >= p[1])
-            || r.fps == 0
-            || r.fps > i32::MAX as u32
-        {
-            return Err(invalid(
-                op,
-                "expected sorted unique frames and a positive cadence",
-            ));
+        async {
+            let op = ExtractFrames::OPERATION;
+            if r.frames.is_empty()
+                || r.frames.windows(2).any(|p| p[0] >= p[1])
+                || r.fps == 0
+                || r.fps > i32::MAX as u32
+            {
+                return Err(invalid(
+                    op,
+                    "expected sorted unique frames and a positive cadence",
+                ));
+            }
+            let (w, h) = super::video_composition::display_size(self, r.input, op).await?;
+            let canvas = Canvas::new(w, h);
+            let n = r.frames.len() as u64;
+            budget(op, n, canvas)?;
+            publish::publish(op, r.directory, true, async |dir| {
+                let mut cmd = tools::command(Tool::Ffmpeg);
+                tools::input(&mut cmd, tools::VIDEO, r.input, op)?;
+                let select = select(r.frames);
+                cmd.current_dir(dir).args([
+                    "-map",
+                    "0:V:0",
+                    "-vf",
+                    &format!("setpts=PTS-STARTPTS,fps={},select='{select}'", r.fps),
+                    "-fps_mode",
+                    "passthrough",
+                    "-frames:v",
+                    &n.to_string(),
+                    "-start_number",
+                    "0",
+                    "-c:v",
+                    "png",
+                    "-f",
+                    "image2",
+                    "%06d.png",
+                ]);
+                self.run(op, Stage::Render, Tool::Ffmpeg, cmd, 0).await?;
+                verify(op, dir, n, canvas).await
+            })
+            .await
         }
-        let (w, h) = super::video_composition::display_size(self, r.input, op).await?;
-        let canvas = Canvas::exact(w, h);
-        let n = r.frames.len() as u64;
-        budget(op, n, canvas)?;
-        publish::publish(op, r.output, true, async |dir| {
-            let mut cmd = tools::command(Tool::Ffmpeg);
-            tools::input(&mut cmd, tools::VIDEO, r.input, op)?;
-            let select = select(r.frames);
-            cmd.current_dir(dir).args([
-                "-map",
-                "0:V:0",
-                "-vf",
-                &format!("setpts=PTS-STARTPTS,fps={},select='{select}'", r.fps),
-                "-fps_mode",
-                "passthrough",
-                "-frames:v",
-                &n.to_string(),
-                "-start_number",
-                "0",
-                "-c:v",
-                "png",
-                "-f",
-                "image2",
-                "%06d.png",
-            ]);
-            self.run(op, LocalStage::Render, Tool::Ffmpeg, cmd, 0)
-                .await?;
-            verify(op, dir, n, canvas).await
-        })
         .await
+        .map_err(MediaError::before_publication)
     }
 }
 /// Evenly sample a picture stream including its first and last decoded frames.
 #[derive(Debug)]
 pub struct ContactSheet<'a> {
     /// Source video.
-    pub input: &'a Path,
+    pub(super) input: &'a Path,
     /// New file or buffer replaced after verification.
-    pub output: ImageOutput<'a>,
+    pub(super) output: ImageOutput<'a>,
     /// Columns and rows in reading order.
-    pub grid: (u16, u16),
+    pub(super) grid: (u16, u16),
     /// Exact still extent.
-    pub canvas: Canvas,
+    pub(super) canvas: Canvas,
     /// Output format.
-    pub encoding: ImageEncoding,
+    pub(super) encoding: ImageEncoding,
 }
 impl<'a> ContactSheet<'a> {
+    /// Returns the requested input.
+    pub fn input(&self) -> &'a Path {
+        self.input
+    }
+    /// Returns the requested output.
+    pub fn output(&self) -> &ImageOutput<'a> {
+        &self.output
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn into_output(self) -> ImageOutput<'a> {
+        self.output
+    }
+    /// Returns the requested grid.
+    pub fn get_grid(&self) -> (u16, u16) {
+        self.grid
+    }
+    /// Returns the requested canvas.
+    pub fn get_canvas(&self) -> Canvas {
+        self.canvas
+    }
+    /// Returns the requested encoding.
+    pub fn get_encoding(&self) -> ImageEncoding {
+        self.encoding
+    }
+
     /// Default to 4 by 3 cells on a 1280 by 720 canvas.
     pub fn new(input: &'a Path, output: impl Into<ImageOutput<'a>>) -> Self {
         Self {
             input,
             output: output.into(),
             grid: (4, 3),
-            canvas: Canvas::exact(1280, 720),
+            canvas: Canvas::new(1280, 720),
             encoding: ImageEncoding::Png,
         }
     }
     /// Choose columns and rows, at most 256 cells.
-    pub fn with_grid(mut self, x: u16, y: u16) -> Self {
+    #[must_use]
+    pub fn grid(mut self, x: u16, y: u16) -> Self {
         self.grid = (x, y);
         self
     }
     /// Set exact dimensions. Remainder pixels form a right or bottom margin.
-    pub fn with_canvas(mut self, c: Canvas) -> Self {
+    #[must_use]
+    pub fn canvas(mut self, c: Canvas) -> Self {
         self.canvas = c;
         self
     }
     /// Set the still encoding.
-    pub fn with_encoding(mut self, e: ImageEncoding) -> Self {
+    #[must_use]
+    pub fn encoding(mut self, e: ImageEncoding) -> Self {
         self.encoding = e;
         self
     }
 }
 impl private::Sealed for ContactSheet<'_> {}
-impl LocalRequest for ContactSheet<'_> {
+impl Request for ContactSheet<'_> {
     type Output = ();
+    const OPERATION: &'static str = "contact_sheet";
 }
-impl ExecuteLocal<ContactSheet<'_>> for MediaProcessor {
+impl Execute<ContactSheet<'_>> for MediaProcessor {
     async fn execute(&self, r: ContactSheet<'_>) -> Result<(), MediaError> {
-        let op = "contact_sheet";
+        async {
+        let op = ContactSheet::OPERATION;
+        still::validate_encoding(op, r.encoding)?;
         let (w, h) = image::still_size(r.canvas, op)?;
         let (cols, rows) = (u32::from(r.grid.0), u32::from(r.grid.1));
         let cells = cols * rows;
@@ -221,18 +274,12 @@ impl ExecuteLocal<ContactSheet<'_>> for MediaProcessor {
         ]);
         let tile = (cw * ch * 4) as usize;
         let bytes = self
-            .run(
-                op,
-                LocalStage::Render,
-                Tool::Ffmpeg,
-                cmd,
-                tile * unique.len(),
-            )
+            .run(op, Stage::Render, Tool::Ffmpeg, cmd, tile * unique.len())
             .await?;
         if bytes.len() != tile * unique.len() {
             return Err(invalid(op, "decoded contact sheet frame count changed"));
         }
-        let pixels = still_codec::blocking(op, LocalStage::Render, None, move || {
+        let pixels = still_codec::blocking(op, Stage::Render, None, move || {
             let mut output = ::image::RgbaImage::new(w, h);
             let mut id = 0;
             for (i, index) in indices.into_iter().enumerate() {
@@ -252,5 +299,6 @@ impl ExecuteLocal<ContactSheet<'_>> for MediaProcessor {
         })
         .await?;
         still::publish(op, r.output, r.encoding, pixels, (w, h)).await
+        }.await.map_err(MediaError::before_publication)
     }
 }

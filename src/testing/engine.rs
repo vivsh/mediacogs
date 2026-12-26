@@ -57,6 +57,7 @@ impl MediaMockBuilder {
     }
 
     /// Defines an ordered chain within an unordered group.
+    #[must_use]
     pub fn branch(mut self, build: impl FnOnce(Self) -> Self) -> Self {
         if !self.unordered {
             self.errors

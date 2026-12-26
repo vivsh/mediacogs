@@ -1,6 +1,6 @@
 //! Shared transport, verification, and atomic package publication.
 use super::catalog::{Download, File, Package, Release, Source};
-use crate::{ErrorKind, MediaError, staging};
+use crate::{ErrorKind, MediaError, error::Publication, staging};
 use sha2::{Digest, Sha256};
 use std::{
     io,
@@ -15,12 +15,14 @@ const OP: &str = "install_package";
 
 impl Package {
     fn error(self, kind: ErrorKind, message: impl std::fmt::Display) -> MediaError {
-        MediaError::new(kind, format!("FFmpeg: {message}")).with_operation(OP)
+        MediaError::new(kind, format!("FFmpeg: {message}"))
+            .with_operation(OP)
+            .with_publication(Publication::NotCommitted)
     }
 
     fn io(self, what: impl std::fmt::Display, error: io::Error) -> MediaError {
-        self.error(ErrorKind::Other, format_args!("{what}: {error}"))
-            .with_source(MediaError::from_error(ErrorKind::Other, &error, &[]))
+        self.error(ErrorKind::Io, format_args!("{what}: {error}"))
+            .with_source(MediaError::from_error(ErrorKind::Io, &error, &[]))
     }
 
     /// Preserves the response status and transport cause without retaining the request or redirect URL.
@@ -109,7 +111,7 @@ async fn fetch(
         .map_err(|error| package.network(error))?;
     if response.content_length().is_some_and(|size| size > LIMIT) {
         return Err(package.error(
-            ErrorKind::InvalidResponse,
+            ErrorKind::InvalidPackage,
             "download exceeds release size limit",
         ));
     }
@@ -125,7 +127,7 @@ async fn fetch(
         size += chunk.len() as u64;
         if size > LIMIT {
             return Err(package.error(
-                ErrorKind::InvalidResponse,
+                ErrorKind::InvalidPackage,
                 "download exceeded release size limit",
             ));
         }
@@ -146,7 +148,7 @@ async fn verify_file(package: Package, directory: &Path, pin: &File) -> Result<(
         .map_err(|e| package.io(format_args!("inspect {}", pin.name), e))?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > LIMIT {
         return Err(package.error(
-            ErrorKind::InvalidResponse,
+            ErrorKind::InvalidPackage,
             format_args!(
                 "{} must be a nonempty regular file within the size limit",
                 pin.name
@@ -171,7 +173,7 @@ async fn verify_file(package: Package, directory: &Path, pin: &File) -> Result<(
     }
     if file.limit() == 0 || format!("{:x}", hash.finalize()) != pin.sha256 {
         return Err(package.error(
-            ErrorKind::InvalidResponse,
+            ErrorKind::InvalidPackage,
             format_args!(
                 "{} failed pinned SHA-256 verification or exceeds the size limit",
                 pin.name
@@ -189,7 +191,7 @@ async fn verify(package: Package, release: &Release, path: &Path) -> Result<(), 
         .is_dir()
     {
         return Err(package.error(
-            ErrorKind::InvalidResponse,
+            ErrorKind::InvalidPackage,
             "release must be a regular directory",
         ));
     }
@@ -203,7 +205,7 @@ async fn verify(package: Package, release: &Release, path: &Path) -> Result<(), 
                 .map_err(|e| package.io(format_args!("inspect {} permissions", file.name), e))?;
             if metadata.permissions().mode() & 0o111 == 0 {
                 return Err(package.error(
-                    ErrorKind::InvalidResponse,
+                    ErrorKind::InvalidPackage,
                     format_args!("{} is missing execute permission", file.name),
                 ));
             }
@@ -230,14 +232,20 @@ where
         Some(root.to_owned()),
         |e| package.io("create private package staging directory", e),
         |e, installed| {
-            package.io(
-                if installed {
-                    "package installed; staging cleanup failed"
+            package
+                .io(
+                    if installed {
+                        "package installed; staging cleanup failed"
+                    } else {
+                        "staging cleanup failed"
+                    },
+                    e,
+                )
+                .with_publication(if installed {
+                    Publication::Committed
                 } else {
-                    "staging cleanup failed"
-                },
-                e,
-            )
+                    Publication::NotCommitted
+                })
         },
         async |stage| {
             let pending = stage.join("package");
@@ -269,7 +277,12 @@ where
                     verify(package, release, &target).await?;
                     Ok(target)
                 }
-                Err(error) => Err(package.io("publish package directory", error)),
+                Err(error) => {
+                    let publication = Publication::from_commit_error(&error);
+                    Err(package
+                        .io("publish package directory", error)
+                        .with_publication(publication))
+                }
             }
         },
     )
@@ -355,13 +368,13 @@ fn extract_entries(
             .find(|member| path.as_os_str() == member.name)
             .ok_or_else(|| {
                 package.error(
-                    ErrorKind::InvalidResponse,
+                    ErrorKind::InvalidPackage,
                     "unexpected file in release archive",
                 )
             })?;
         if !entry.header().entry_type().is_file() || entry.size() == 0 || entry.size() > LIMIT {
             return Err(package.error(
-                ErrorKind::InvalidResponse,
+                ErrorKind::InvalidPackage,
                 "archive member must be a nonempty regular file within the size limit",
             ));
         }

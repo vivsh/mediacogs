@@ -16,10 +16,7 @@ fn skips_non_executable_path_candidate() {
         second.canonicalize().unwrap()
     );
     let missing = find_tool(Tool::Ffmpeg, vec![first.clone()], true).unwrap_err();
-    assert_eq!(
-        missing.local_media().unwrap().issue,
-        LocalIssue::MissingTool
-    );
+    assert_eq!(missing.diagnostic().unwrap().issue, Issue::MissingTool);
     assert_eq!(
         find_tool(Tool::Ffmpeg, vec![first.clone()], false).unwrap(),
         first.canonicalize().unwrap()

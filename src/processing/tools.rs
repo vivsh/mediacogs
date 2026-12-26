@@ -1,6 +1,6 @@
 pub(super) use super::publish::{render, staged};
 use super::{MediaProcessor, diagnostic::*};
-use crate::{ErrorBody, MediaError, redact::text as sanitized_text};
+use crate::{DiagnosticExcerpt, MediaError, redact::text as sanitized_text};
 use std::{
     future::Future,
     io,
@@ -16,7 +16,7 @@ pub(super) trait Runner: Sync {
     fn run(
         &self,
         op: &'static str,
-        stage: LocalStage,
+        stage: Stage,
         tool: Tool,
         cmd: Command,
         limit: usize,
@@ -43,7 +43,7 @@ pub(super) fn input(
     path: &Path,
     op: &'static str,
 ) -> Result<(), MediaError> {
-    let path = super::client::file(path).map_err(|e| io_error(op, LocalStage::Validation, e))?;
+    let path = super::client::file(path).map_err(|e| io_error(op, Stage::Validation, e))?;
     cmd.args([
         "-protocol_whitelist",
         "file",
@@ -59,7 +59,8 @@ pub(super) fn input(
 async fn capture(mut pipe: impl AsyncRead + Unpin, limit: usize) -> io::Result<(Vec<u8>, bool)> {
     let mut data = Vec::new();
     let mut truncated = false;
-    let mut buffer = [0u8; 8192];
+    // Both capture futures are held across awaits inside an already nested render future.
+    let mut buffer = vec![0u8; 8192];
     loop {
         let n = pipe.read(&mut buffer).await?;
         if n == 0 {
@@ -75,7 +76,7 @@ impl Runner for MediaProcessor {
     async fn run(
         &self,
         op: &'static str,
-        stage: LocalStage,
+        stage: Stage,
         tool: Tool,
         cmd: Command,
         limit: usize,
@@ -95,8 +96,7 @@ impl Runner for MediaProcessor {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let io = |e: io::Error| {
-            let mut d =
-                LocalMediaDiagnostic::new(stage, LocalIssue::Io(e.kind(), e.raw_os_error()));
+            let mut d = Diagnostic::new(stage, Issue::Io(e.kind(), e.raw_os_error()));
             d.tool = Some(tool);
             d.error(op, format!("{} I/O failed: {e}", tool.name()))
         };
@@ -125,11 +125,11 @@ impl Runner for MediaProcessor {
             .iter()
             .any(|phrase| errors.windows(phrase.len()).any(|w| w == *phrase))
             {
-                LocalIssue::IncompatibleBuild
+                Issue::IncompatibleBuild
             } else {
-                LocalIssue::ProcessFailure
+                Issue::ProcessFailure
             };
-            let mut d = LocalMediaDiagnostic::new(stage, issue);
+            let mut d = Diagnostic::new(stage, issue);
             d.tool = Some(tool);
             d.exit_code = status.code();
             #[cfg(unix)]
@@ -153,9 +153,9 @@ impl Runner for MediaProcessor {
             let truncated = cut || evidence.len() > 16 * 1024;
             evidence.truncate(16 * 1024);
             d.stderr = Some(if truncated {
-                ErrorBody::Incomplete(evidence)
+                DiagnosticExcerpt::Incomplete(evidence)
             } else {
-                ErrorBody::Complete(evidence)
+                DiagnosticExcerpt::Complete(evidence)
             });
             let subject = d
                 .input_index
@@ -168,7 +168,7 @@ impl Runner for MediaProcessor {
             return Err(d.error(op, message));
         }
         if overflow {
-            let mut diagnostic = LocalMediaDiagnostic::new(stage, LocalIssue::OutputLimit);
+            let mut diagnostic = Diagnostic::new(stage, Issue::OutputLimit);
             diagnostic.tool = Some(tool);
             return Err(diagnostic.error(op, "Required tool output exceeded the capture budget"));
         }
@@ -250,11 +250,10 @@ pub(super) async fn check(r: &impl Runner) -> Result<(), MediaError> {
         let mut c = Command::new(tool.name());
         c.arg("-version");
         let data = r
-            .run("create", LocalStage::Discovery, tool, c, 128 * 1024)
+            .run("create", Stage::Discovery, tool, c, 128 * 1024)
             .await?;
         if !data.starts_with(format!("{} version ", tool.name()).as_bytes()) {
-            let mut diagnostic =
-                LocalMediaDiagnostic::new(LocalStage::Discovery, LocalIssue::IncompatibleBuild);
+            let mut diagnostic = Diagnostic::new(Stage::Discovery, Issue::IncompatibleBuild);
             diagnostic.tool = Some(tool);
             return Err(
                 diagnostic.error("create", format!("Expected {} version banner", tool.name()))
@@ -280,9 +279,7 @@ pub(super) async fn check_list(
 ) -> Result<(), MediaError> {
     let mut cmd = Command::new(tool.name());
     cmd.args(["-hide_banner", flag]);
-    let data = r
-        .run(op, LocalStage::Discovery, tool, cmd, 1024 * 1024)
-        .await?;
+    let data = r.run(op, Stage::Discovery, tool, cmd, 1024 * 1024).await?;
     let table = String::from_utf8_lossy(&data);
     let names: Vec<_> = table
         .lines()
@@ -290,8 +287,7 @@ pub(super) async fn check_list(
         .flat_map(|s| s.split(','))
         .collect();
     if let Some(missing) = requirements.iter().find(|s| !names.contains(s)) {
-        let mut diagnostic =
-            LocalMediaDiagnostic::new(LocalStage::Discovery, LocalIssue::IncompatibleBuild);
+        let mut diagnostic = Diagnostic::new(Stage::Discovery, Issue::IncompatibleBuild);
         diagnostic.tool = Some(tool);
         return Err(diagnostic.error(op, format!("{} {flag} lacks {missing}", tool.name())));
     }
@@ -317,3 +313,7 @@ pub(super) fn progress_value(out: &[u8], op: &'static str, key: &str) -> Result<
         .filter(|n| *n > 0)
         .ok_or_else(|| super::probe::bad(op, "missing or invalid final FFmpeg progress counter"))
 }
+
+#[cfg(test)]
+#[path = "tests/tools.rs"]
+mod tests;

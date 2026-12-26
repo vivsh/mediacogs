@@ -6,7 +6,9 @@ mod overlays;
 #[path = "local_media/video_edits.rs"]
 mod video_edits;
 
-use mediacogs::*;
+use mediacogs::{
+    audio::*, error::*, geometry::*, image::*, inspect::*, layer::*, text::*, video::*, *,
+};
 use std::{path::Path, time::Duration};
 use tokio::process::Command;
 
@@ -18,15 +20,15 @@ async fn real_audio_boundaries() {
     let tone = dir.path().join("tone.wav");
     let clip = dir.path().join("clip.mp4");
     make_sources(&tone, &clip).await;
-    let c = MediaProcessorOptions::default().create().await.unwrap();
+    let c = mediacogs::MediaProcessor::system().await.unwrap();
     let wav = dir.path().join("mix");
-    c.execute(RenderAudio::new(
-        &AudioMix::default().with_clip_at(
+    c.execute(
+        (AudioMix::default().place(
             Duration::from_millis(100),
-            AudioClip::new(&tone).with_max_duration(AudioTime::Samples(4800)),
-        ),
-        &wav,
-    ))
+            AudioClip::new(&tone).limit(AudioTime::Samples(4800)),
+        ))
+        .wav(&wav),
+    )
     .await
     .unwrap();
     let pcm = fixture(
@@ -40,23 +42,23 @@ async fn real_audio_boundaries() {
     assert!(pcm[..4700 * 2].iter().all(|b| *b == 0));
     assert!(pcm[5000 * 2..].iter().any(|b| *b != 0));
     let tiny = dir.path().join("tiny");
-    c.execute(TrimVideoFrames::new(&clip, &tiny, 2, 24))
+    c.execute(TrimVideoFrames::new(&clip, 2, 24, &tiny))
         .await
         .unwrap();
     let target = dir.path().join("overrun");
     let err = c
         .execute(CopyVideoStream::new(
             &tiny,
-            &target,
             AudioMux::Replace {
                 input: &wav,
                 overrun: AudioOverrun::Reject,
             },
+            &target,
         ))
         .await
         .unwrap_err();
     assert!(
-        matches!(err.local_media().unwrap().issue,LocalIssue::AudioOverrun{audio,picture} if audio==Duration::from_millis(200) && picture<audio)
+        matches!(err.diagnostic().unwrap().issue,Issue::AudioOverrun{audio,picture} if audio==Duration::from_millis(200) && picture<audio)
     );
     assert!(!target.exists());
     let silent = dir.path().join("silence.wav");
@@ -104,11 +106,12 @@ async fn real_sequence_audio_offset() {
             .arg(&delayed),
     )
     .await;
-    let c = MediaProcessorOptions::default().create().await.unwrap();
+    let c = mediacogs::MediaProcessor::system().await.unwrap();
     let movie = dir.path().join("movie");
     c.execute(
-        RenderVideo::new([delayed.as_path(), silent.as_path()], &movie)
-            .with_timing(mediacogs::ClipTiming::Duration),
+        mediacogs::Video::from_iter([delayed.as_path(), silent.as_path()])
+            .timing(mediacogs::video::ClipTiming::Duration)
+            .mp4(&movie),
     )
     .await
     .unwrap();
@@ -139,13 +142,14 @@ async fn real_sequence_audio_offset() {
 /// Missing executables have a typed discovery error with a concrete remedy.
 async fn missing_tools() {
     let d = tempfile::tempdir().unwrap();
-    let e = MediaProcessorOptions::default()
-        .with_tools(d.path().join("absent"), d.path().join("absent-probe"))
-        .create()
-        .await
-        .unwrap_err();
-    assert_eq!(e.local_media().unwrap().issue, LocalIssue::MissingTool);
-    assert_eq!(e.local_media().unwrap().tool, Some(Tool::Ffmpeg));
+    let e = mediacogs::MediaProcessor::with_tools(
+        d.path().join("absent"),
+        d.path().join("absent-probe"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.diagnostic().unwrap().issue, Issue::MissingTool);
+    assert_eq!(e.diagnostic().unwrap().tool, Some(Tool::Ffmpeg));
 }
 /// A truncated fast-start MP4 with decodable early frames must never publish a stale final picture.
 #[tokio::test]
@@ -174,7 +178,7 @@ async fn real_damaged_tail() {
     file.set_len(file.metadata().unwrap().len() * 3 / 4)
         .unwrap();
     drop(file);
-    let c = MediaProcessorOptions::default().create().await.unwrap();
+    let c = mediacogs::MediaProcessor::system().await.unwrap();
     let target = dir.path().join("last");
     let err = c
         .execute(ExtractLastFrame::new(&clip, &target))
@@ -206,13 +210,13 @@ async fn real_competing_renders() {
             .arg(&clip),
     )
     .await;
-    let c = MediaProcessorOptions::default().create().await.unwrap();
+    let c = mediacogs::MediaProcessor::system().await.unwrap();
     let out = d.path().join("frame");
     let req = ExtractLastFrame::new(&clip, &out);
     let (a, b) = tokio::join!(c.execute(req), c.execute(req));
     assert_ne!(a.is_ok(), b.is_ok());
     let e = a.and(b).unwrap_err();
-    assert_eq!(e.local_media().unwrap().issue, LocalIssue::TargetExists);
+    assert_eq!(e.diagnostic().unwrap().issue, Issue::TargetExists);
     c.execute(ValidateMedia::new(&out, MediaProfile::Png))
         .await
         .unwrap();
@@ -227,11 +231,11 @@ async fn real_media_operations() {
     let audio = path("tone.wav");
     let clip = path("clip.mp4");
     make_sources(&audio, &clip).await;
-    let c = MediaProcessorOptions::default().create().await.unwrap();
+    let c = mediacogs::MediaProcessor::system().await.unwrap();
     verify_audio_and_image(&c, dir.path(), &audio, &clip).await;
     let wav = path("mix");
     let trimmed = path("trimmed");
-    c.execute(TrimVideoFrames::new(&clip, &trimmed, 12, 24))
+    c.execute(TrimVideoFrames::new(&clip, 12, 24, &trimmed))
         .await
         .unwrap();
     let timing = c
@@ -241,12 +245,12 @@ async fn real_media_operations() {
     assert!(timing.duration.abs_diff(Duration::from_millis(500)) <= Duration::from_micros(2));
     let too_short = path("short");
     let error = c
-        .execute(TrimVideoFrames::new(&clip, &too_short, 25, 24))
+        .execute(TrimVideoFrames::new(&clip, 25, 24, &too_short))
         .await
         .unwrap_err();
     assert_eq!(
-        error.local_media().unwrap().issue,
-        LocalIssue::FrameCountMismatch {
+        error.diagnostic().unwrap().issue,
+        Issue::FrameCountMismatch {
             expected: 25,
             actual: 24
         }
@@ -255,16 +259,16 @@ async fn real_media_operations() {
     let voiced = path("voiced");
     c.execute(CopyVideoStream::new(
         &trimmed,
-        &voiced,
         AudioMux::Replace {
             input: &wav,
             overrun: AudioOverrun::Reject,
         },
+        &voiced,
     ))
     .await
     .unwrap();
     let stripped = path("stripped");
-    c.execute(CopyVideoStream::new(&voiced, &stripped, AudioMux::Remove))
+    c.execute(CopyVideoStream::new(&voiced, AudioMux::Remove, &stripped))
         .await
         .unwrap();
     let packets = async |p: &Path| {
@@ -290,9 +294,13 @@ async fn real_media_operations() {
     assert_eq!(packets(&trimmed).await, packets(&voiced).await);
     assert_eq!(packets(&trimmed).await, packets(&stripped).await);
     let capped = path("capped");
-    c.execute(TrimVideo::new(&voiced, &capped, 1))
-        .await
-        .unwrap();
+    c.execute(TrimVideo::new(
+        &voiced,
+        std::time::Duration::from_secs(1),
+        &capped,
+    ))
+    .await
+    .unwrap();
     c.execute(ValidateMedia::new(&capped, MediaProfile::Mp4H264Aac))
         .await
         .unwrap();
@@ -300,22 +308,22 @@ async fn real_media_operations() {
 }
 
 struct Fake;
-impl ExecuteLocal<ProbeMedia<'_>> for Fake {
+impl Execute<ProbeMedia<'_>> for Fake {
     async fn execute(&self, request: ProbeMedia<'_>) -> Result<MediaInfo, MediaError> {
-        assert_eq!(request.input, Path::new("previous.mp4"));
+        assert_eq!(request.input(), Path::new("previous.mp4"));
         let mut picture = StreamInfo::new(StreamKind::Video, "h264");
         picture.duration = Some(Duration::from_millis(500));
         Ok(MediaInfo::new(None, vec![picture]))
     }
 }
-impl ExecuteLocal<ExtractLastFrame<'_>> for Fake {
+impl Execute<ExtractLastFrame<'_>> for Fake {
     async fn execute(&self, req: ExtractLastFrame<'_>) -> Result<(), MediaError> {
-        assert_eq!(req.input, Path::new("previous.mp4"));
+        assert_eq!(req.input(), Path::new("previous.mp4"));
         Err(
-            MediaError::new(mediacogs::ErrorKind::InvalidResponse, "corrupt video")
-                .with_local_media(
+            MediaError::new(mediacogs::error::ErrorKind::InvalidMedia, "corrupt video")
+                .with_diagnostic(
                     "extract_last_frame",
-                    LocalMediaDiagnostic::new(LocalStage::Render, LocalIssue::InvalidMedia),
+                    Diagnostic::new(Stage::Render, Issue::InvalidMedia),
                 ),
         )
     }
@@ -332,7 +340,7 @@ async fn typed_fake() {
         .execute(ExtractLastFrame::new(clip, Path::new("frame.png")))
         .await
         .unwrap_err();
-    assert_eq!(err.local_media().unwrap().issue, LocalIssue::InvalidMedia);
+    assert_eq!(err.diagnostic().unwrap().issue, Issue::InvalidMedia);
 }
 /// Runs a fixture command and reports its diagnostic on failure.
 async fn fixture(c: &mut Command) -> Vec<u8> {
@@ -372,7 +380,7 @@ async fn real_last_frame() {
             .arg(&clip),
     )
     .await;
-    let client = MediaProcessorOptions::default().create().await.unwrap();
+    let client = mediacogs::MediaProcessor::system().await.unwrap();
     let req = ExtractLastFrame::new(&clip, &img);
     client.execute(req).await.unwrap();
     let rgb = async |path: &Path| {
@@ -398,7 +406,7 @@ async fn real_last_frame() {
     assert_eq!(all.len(), 48 * 32 * 3 * 11);
     assert_eq!(rgb(&img).await, all[all.len() - 48 * 32 * 3..]);
     let err = client.execute(req).await.unwrap_err();
-    assert_eq!(err.local_media().unwrap().issue, LocalIssue::TargetExists);
+    assert_eq!(err.diagnostic().unwrap().issue, Issue::TargetExists);
 }
 
 /// Checks audio measurements, track placement, and still transforms on real input.
@@ -430,16 +438,18 @@ async fn verify_audio_and_image(c: &MediaProcessor, dir: &Path, audio: &Path, cl
         .unwrap();
     let png = dir.join("transformed");
     c.execute(
-        RenderImage::new(&still, &png)
-            .with_crop(Rect::new(1, 2, 11, 9))
-            .with_fit(Fit::new(Canvas::exact(24, 32), Framing::Contain))
-            .with_layer(
+        mediacogs::Image::open(&still)
+            .crop(Rect::new(1, 2, 11, 9))
+            .fit(Fit::new(Canvas::new(24, 32), Framing::Contain))
+            .layer(
                 Layer::image(&still)
-                    .at(Anchor::BottomRight)
+                    .anchor(Anchor::BottomRight)
                     .offset(-3, -3)
-                    .with_width(Size::pixels(18))
-                    .with_opacity(0.5),
-            ),
+                    .sizing(mediacogs::layer::Sizing::Width(Size::pixels(18)))
+                    .opacity(0.5),
+            )
+            .png()
+            .to_file(&png),
     )
     .await
     .unwrap();
@@ -453,13 +463,13 @@ async fn verify_audio_and_image(c: &MediaProcessor, dir: &Path, audio: &Path, cl
     assert_eq!(rgba.len(), 24 * 32 * 4);
     assert_eq!(rgba[3], 0);
     let wav = dir.join("mix");
-    c.execute(RenderAudio::new(
-        &AudioMix::default().with_clip_at(
+    c.execute(
+        (AudioMix::default().place(
             Duration::from_millis(100),
-            AudioClip::new(audio).with_gain_db(-6.0),
-        ),
-        &wav,
-    ))
+            AudioClip::new(audio).gain_db(-6.0),
+        ))
+        .wav(&wav),
+    )
     .await
     .unwrap();
     assert_eq!(
@@ -479,8 +489,9 @@ async fn verify_assembly(
     audio: &Path,
 ) {
     let assembly = dir.join("assembly");
-    let request = RenderVideo::new([trimmed, trimmed], &assembly)
-        .with_audio(mediacogs::VideoAudio::Replace(audio));
+    let plan = mediacogs::Video::from_iter([trimmed, trimmed])
+        .clip_audio(mediacogs::video::ClipAudio::Replace(audio));
+    let request = plan.mp4(&assembly);
     tokio::time::timeout(Duration::from_secs(60), c.execute(request))
         .await
         .expect("short soundtrack padding must stop at picture EOF")
@@ -493,14 +504,20 @@ async fn verify_assembly(
     );
     let movie = dir.join("movie");
     let placement = AudioClip::new(audio)
-        .with_trim(AudioTime::Samples(0)..AudioTime::Samples(24_000))
-        .with_loop_period(AudioTime::Samples(12_000))
-        .with_fade_out(AudioTime::Samples(1200))
-        .with_gain_ramp(GainRamp::new(0, 1200, -12., -6.));
+        .trim(AudioTime::Samples(0)..AudioTime::Samples(24_000))
+        .repeat_prefix(AudioTime::Samples(12_000))
+        .fade_out(AudioTime::Samples(1200))
+        .gain_ramp(GainRamp::new(
+            AudioTime::Samples(0),
+            AudioTime::Samples(1200),
+            -12.,
+            -6.,
+        ));
     c.execute(
-        RenderVideo::new([trimmed, voiced], &movie)
-            .with_timing(mediacogs::ClipTiming::Duration)
-            .with_audio_mix(&AudioMix::default().with_clip_at(AudioTime::Samples(6000), placement)),
+        mediacogs::Video::from_iter([trimmed, voiced])
+            .timing(mediacogs::video::ClipTiming::Duration)
+            .soundtrack(&AudioMix::default().place(AudioTime::Samples(6000), placement))
+            .mp4(&movie),
     )
     .await
     .unwrap();
@@ -554,36 +571,38 @@ async fn real_sequence_rejects_short_placement_before_publication() {
     let tone = dir.path().join("tone.wav");
     let clip = dir.path().join("clip.mp4");
     make_sources(&tone, &clip).await;
-    let c = MediaProcessorOptions::default().create().await.unwrap();
+    let c = mediacogs::MediaProcessor::system().await.unwrap();
     let output = dir.path().join("movie.mp4");
     // The fixture has 6,000 samples at 24 kHz, equivalent to 12,000 sequence samples.
     for placement in [
-        AudioClip::new(&tone).with_trim(AudioTime::Samples(0)..AudioTime::Samples(48_000)),
-        AudioClip::new(&tone).with_trim(AudioTime::Samples(12_000)..AudioTime::Samples(12_001)),
+        AudioClip::new(&tone).trim(AudioTime::Samples(0)..AudioTime::Samples(48_000)),
+        AudioClip::new(&tone).trim(AudioTime::Samples(12_000)..AudioTime::Samples(12_001)),
         AudioClip::new(&tone)
-            .with_trim(AudioTime::Samples(0)..AudioTime::Samples(48_000))
-            .with_loop_period(AudioTime::Samples(12_001)),
+            .trim(AudioTime::Samples(0)..AudioTime::Samples(48_000))
+            .repeat_prefix(AudioTime::Samples(12_001)),
     ] {
         let error = c
             .execute(
-                RenderVideo::new([clip.as_path()], &output)
-                    .with_timing(mediacogs::ClipTiming::Duration)
-                    .with_audio_mix(&AudioMix::new([placement])),
+                mediacogs::Video::from_iter([clip.as_path()])
+                    .timing(mediacogs::video::ClipTiming::Duration)
+                    .soundtrack(&AudioMix::from_iter([placement]))
+                    .mp4(&output),
             )
             .await
             .unwrap_err();
-        let diagnostic = error.local_media().unwrap();
-        assert_eq!(diagnostic.stage, LocalStage::Validation);
-        assert_eq!(diagnostic.issue, LocalIssue::InvalidRequest);
+        let diagnostic = error.diagnostic().unwrap();
+        assert_eq!(diagnostic.stage, Stage::Validation);
+        assert_eq!(diagnostic.issue, Issue::InvalidRequest);
         assert_eq!(diagnostic.input_index, Some(1));
         assert!(!output.exists());
     }
     c.execute(
-        RenderVideo::new([clip.as_path()], &output)
-            .with_timing(mediacogs::ClipTiming::Duration)
-            .with_audio_mix(&AudioMix::new([
-                AudioClip::new(&tone).with_trim(AudioTime::Samples(0)..AudioTime::Samples(12_000))
-            ])),
+        mediacogs::Video::from_iter([clip.as_path()])
+            .timing(mediacogs::video::ClipTiming::Duration)
+            .soundtrack(&AudioMix::from_iter([
+                AudioClip::new(&tone).trim(AudioTime::Samples(0)..AudioTime::Samples(12_000))
+            ]))
+            .mp4(&output),
     )
     .await
     .unwrap();
@@ -628,7 +647,7 @@ async fn check_lossless_jpeg_pixels(width: u32, height: u32) {
             .arg(&src),
     )
     .await;
-    let processor = MediaProcessorOptions::default().create().await.unwrap();
+    let processor = mediacogs::MediaProcessor::system().await.unwrap();
     processor
         .execute(ValidateMedia::new(&src, MediaProfile::Image))
         .await
@@ -641,11 +660,11 @@ async fn check_lossless_jpeg_pixels(width: u32, height: u32) {
             .picture()
             .unwrap()
             .canvas,
-        Some(Canvas::exact(width, height))
+        Some(Canvas::new(width, height))
     );
     let dst = dir.path().join("out.image");
     processor
-        .execute(RenderImage::new(&src, &dst))
+        .execute(mediacogs::Image::open(&src).png().to_file(&dst))
         .await
         .unwrap();
     let mut frames = vec![];
@@ -661,4 +680,30 @@ async fn check_lossless_jpeg_pixels(width: u32, height: u32) {
         );
     }
     assert_eq!(frames[0], frames[1]);
+}
+
+#[tokio::test]
+#[ignore = "requires local FFmpeg and ffprobe"]
+async fn review_regression_copies_picture_with_flac_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let audio = dir.path().join("tone.flac");
+    let clip = dir.path().join("clip.mp4");
+    let out = dir.path().join("replacement.mp4");
+    make_sources(&audio, &clip).await;
+    let media = mediacogs::MediaProcessor::system().await.unwrap();
+    media
+        .execute(CopyVideoStream::new(
+            &clip,
+            AudioMux::Replace {
+                input: &audio,
+                overrun: AudioOverrun::Reject,
+            },
+            &out,
+        ))
+        .await
+        .unwrap();
+    media
+        .execute(ValidateMedia::new(&out, MediaProfile::Mp4H264Aac))
+        .await
+        .unwrap();
 }

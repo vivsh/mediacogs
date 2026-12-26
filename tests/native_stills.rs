@@ -1,5 +1,5 @@
-use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
-use mediacogs::*;
+use ::image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+use mediacogs::{error::*, geometry::*, image::*, inspect::*, layer::*, text::*, *};
 use std::io::Cursor;
 
 /// Create an encoded fixture in memory without any external executable.
@@ -40,14 +40,16 @@ async fn image_only_child() {
     let mut title = Vec::new();
     processor
         .execute(
-            RenderImage::new(&base, &mut title)
-                .with_fit(Fit::new(Canvas::exact(240, 80), Framing::Contain))
-                .with_layer(Layer::text(TextBox::tight(), "Scene 1 — पहला दृश्य")),
+            mediacogs::Image::open(&base)
+                .fit(Fit::new(Canvas::new(240, 80), Framing::Contain))
+                .layer(Layer::text("Scene 1 — पहला दृश्य", TextBox::tight()))
+                .png()
+                .to_buffer(&mut title),
         )
         .await
         .unwrap();
     assert!(
-        image::load_from_memory(&title)
+        ::image::load_from_memory(&title)
             .unwrap()
             .into_rgba8()
             .pixels()
@@ -55,13 +57,18 @@ async fn image_only_child() {
     );
     let preview = dir.path().join("thumbnail.webp");
     processor
-        .execute(ImageThumbnail::new(&base, &preview, 6, 6).with_encoding(ImageEncoding::WebP))
+        .execute(
+            mediacogs::Image::open(&base)
+                .webp()
+                .thumbnail(6, 6)
+                .to_file(&preview),
+        )
         .await
         .unwrap();
     let saved = std::fs::read(&preview).unwrap();
-    assert_eq!(image::guess_format(&saved).unwrap(), ImageFormat::WebP);
+    assert_eq!(::image::guess_format(&saved).unwrap(), ImageFormat::WebP);
     assert_eq!(
-        image::load_from_memory(&saved)
+        ::image::load_from_memory(&saved)
             .unwrap()
             .into_rgba8()
             .dimensions(),
@@ -69,26 +76,41 @@ async fn image_only_child() {
     );
     let mut small = Vec::new();
     processor
-        .execute(ImageThumbnail::new(&preview, &mut small, 80, 60))
+        .execute(
+            mediacogs::Image::open(&preview)
+                .png()
+                .thumbnail(80, 60)
+                .to_buffer(&mut small),
+        )
         .await
         .unwrap();
     assert_eq!(
-        image::load_from_memory(&small).unwrap().into_rgba8(),
-        image::load_from_memory(&saved).unwrap().into_rgba8()
+        ::image::load_from_memory(&small).unwrap().into_rgba8(),
+        ::image::load_from_memory(&saved).unwrap().into_rgba8()
     );
     let error = processor
-        .execute(ImageThumbnail::new(&base, &preview, 2, 2))
+        .execute(
+            mediacogs::Image::open(&base)
+                .png()
+                .thumbnail(2, 2)
+                .to_file(&preview),
+        )
         .await
         .unwrap_err();
-    assert_eq!(error.operation(), Some("image_thumbnail"));
-    assert_eq!(error.local_media().unwrap().issue, LocalIssue::TargetExists);
+    assert_eq!(error.operation(), Some("write_image"));
+    assert_eq!(error.diagnostic().unwrap().issue, Issue::TargetExists);
     assert_eq!(std::fs::read(preview).unwrap(), saved);
     let cropped = dir.path().join("opaque-file");
     processor
-        .execute(RenderImage::new(&base, &cropped).with_crop(Rect::new(2, 1, 4, 3)))
+        .execute(
+            mediacogs::Image::open(&base)
+                .crop(Rect::new(2, 1, 4, 3))
+                .png()
+                .to_file(&cropped),
+        )
         .await
         .unwrap();
-    let rgba = image::load_from_memory(&std::fs::read(&cropped).unwrap())
+    let rgba = ::image::load_from_memory(&std::fs::read(&cropped).unwrap())
         .unwrap()
         .into_rgba8();
     assert_eq!(rgba.dimensions(), (4, 3));
@@ -100,16 +122,14 @@ async fn image_only_child() {
     }
     let mut webp = vec![13];
     processor
-        .execute(RenderImage::new(&cropped, &mut webp).with_encoding(ImageEncoding::WebP))
+        .execute(mediacogs::Image::open(&cropped).webp().to_buffer(&mut webp))
         .await
         .unwrap();
-    assert_eq!(image::guess_format(&webp).unwrap(), ImageFormat::WebP);
-    assert_eq!(image::load_from_memory(&webp).unwrap().into_rgba8(), rgba);
+    assert_eq!(::image::guess_format(&webp).unwrap(), ImageFormat::WebP);
+    assert_eq!(::image::load_from_memory(&webp).unwrap().into_rgba8(), rgba);
     let mut jpeg = Vec::new();
     processor
-        .execute(
-            RenderImage::new(&webp, &mut jpeg).with_encoding(ImageEncoding::Jpeg { quality: 100 }),
-        )
+        .execute(mediacogs::Image::open(&webp).jpeg(100).to_buffer(&mut jpeg))
         .await
         .unwrap();
     let named = dir.path().join("source.jpg");
@@ -120,11 +140,11 @@ async fn image_only_child() {
         .unwrap();
     let info = processor.execute(ProbeMedia::new(&named)).await.unwrap();
     let picture = info.picture().unwrap();
-    assert_eq!(picture.canvas, Some(Canvas::exact(4, 3)));
+    assert_eq!(picture.canvas, Some(Canvas::new(4, 3)));
     assert_eq!(picture.codec, "mjpeg");
     let dest = dir.path().join("result.jpg");
     processor
-        .execute(RenderImage::new(&named, &dest))
+        .execute(mediacogs::Image::open(&named).png().to_file(&dest))
         .await
         .unwrap();
     processor
@@ -132,7 +152,7 @@ async fn image_only_child() {
         .await
         .unwrap();
     assert_eq!(
-        image::guess_format(&std::fs::read(dest).unwrap()).unwrap(),
+        ::image::guess_format(&std::fs::read(dest).unwrap()).unwrap(),
         ImageFormat::Png
     );
 }
@@ -147,13 +167,15 @@ async fn native_geometry_and_alpha() {
     let mut bytes = Vec::new();
     processor
         .execute(
-            RenderImage::new(&source, &mut bytes)
-                .with_crop(Rect::new(1, 0, 4, 2))
-                .with_fit(Fit::new(Canvas::exact(4, 4), Framing::Contain)),
+            mediacogs::Image::open(&source)
+                .crop(Rect::new(1, 0, 4, 2))
+                .fit(Fit::new(Canvas::new(4, 4), Framing::Contain))
+                .png()
+                .to_buffer(&mut bytes),
         )
         .await
         .unwrap();
-    let actual = image::load_from_memory(&bytes).unwrap().into_rgba8();
+    let actual = ::image::load_from_memory(&bytes).unwrap().into_rgba8();
     for (x, y, p) in actual.enumerate_pixels() {
         assert_eq!(
             p.0,
@@ -166,24 +188,28 @@ async fn native_geometry_and_alpha() {
     }
     processor
         .execute(
-            RenderImage::new(&source, &mut bytes)
-                .with_fit(Fit::new(Canvas::exact(2, 2), Framing::Cover)),
+            mediacogs::Image::open(&source)
+                .fit(Fit::new(Canvas::new(2, 2), Framing::Cover))
+                .png()
+                .to_buffer(&mut bytes),
         )
         .await
         .unwrap();
-    let actual = image::load_from_memory(&bytes).unwrap().into_rgba8();
+    let actual = ::image::load_from_memory(&bytes).unwrap().into_rgba8();
     for (x, _, p) in actual.enumerate_pixels() {
         assert_eq!(p[0], (x + 2) as u8);
     }
     let odd = png(RgbaImage::from_fn(5, 2, |x, _| Rgba([x as u8, 0, 0, 255])));
     processor
         .execute(
-            RenderImage::new(&odd, &mut bytes)
-                .with_fit(Fit::new(Canvas::exact(2, 2), Framing::Cover)),
+            mediacogs::Image::open(&odd)
+                .fit(Fit::new(Canvas::new(2, 2), Framing::Cover))
+                .png()
+                .to_buffer(&mut bytes),
         )
         .await
         .unwrap();
-    let centered = image::load_from_memory(&bytes).unwrap().into_rgba8();
+    let centered = ::image::load_from_memory(&bytes).unwrap().into_rgba8();
     assert_eq!(centered.get_pixel(0, 0)[0], 2);
     let edge = png(RgbaImage::from_fn(2, 1, |x, _| {
         if x == 0 {
@@ -194,12 +220,14 @@ async fn native_geometry_and_alpha() {
     }));
     processor
         .execute(
-            RenderImage::new(&edge, &mut bytes)
-                .with_fit(Fit::new(Canvas::exact(8, 4), Framing::Cover)),
+            mediacogs::Image::open(&edge)
+                .fit(Fit::new(Canvas::new(8, 4), Framing::Cover))
+                .png()
+                .to_buffer(&mut bytes),
         )
         .await
         .unwrap();
-    let edge = image::load_from_memory(&bytes).unwrap().into_rgba8();
+    let edge = ::image::load_from_memory(&bytes).unwrap().into_rgba8();
     assert!(edge.pixels().any(|p| p[3] > 0 && p[3] < 255));
     for p in edge.pixels().filter(|p| p[3] > 0) {
         assert_eq!(p[2], 0);
@@ -214,16 +242,19 @@ async fn native_geometry_and_alpha() {
     ] {
         processor
             .execute(
-                RenderImage::new(&clear, &mut bytes).with_layer(
-                    Layer::image(&logo)
-                        .at(anchor)
-                        .offset(offset.0, offset.1)
-                        .with_opacity(0.5),
-                ),
+                mediacogs::Image::open(&clear)
+                    .layer(
+                        Layer::image(&logo)
+                            .anchor(anchor)
+                            .offset(offset.0, offset.1)
+                            .opacity(0.5),
+                    )
+                    .png()
+                    .to_buffer(&mut bytes),
             )
             .await
             .unwrap();
-        let actual = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        let actual = ::image::load_from_memory(&bytes).unwrap().into_rgba8();
         for (x, y, p) in actual.enumerate_pixels() {
             assert_eq!(
                 p.0,
@@ -237,13 +268,14 @@ async fn native_geometry_and_alpha() {
     }
     processor
         .execute(
-            RenderImage::new(&clear, &mut bytes)
-                .with_encoding(ImageEncoding::Jpeg { quality: 100 }),
+            mediacogs::Image::open(&clear)
+                .jpeg(100)
+                .to_buffer(&mut bytes),
         )
         .await
         .unwrap();
     assert!(
-        image::load_from_memory(&bytes)
+        ::image::load_from_memory(&bytes)
             .unwrap()
             .into_rgb8()
             .pixels()
@@ -260,44 +292,59 @@ async fn failures_preserve_destinations() {
     let mut buffer = sentinel.clone();
     let bad_logo = b"invalid watermark";
     let err = processor
-        .execute(RenderImage::new(&source, &mut buffer).with_layer(Layer::image(bad_logo)))
+        .execute(
+            mediacogs::Image::open(&source)
+                .layer(Layer::image(bad_logo))
+                .png()
+                .to_buffer(&mut buffer),
+        )
         .await
         .unwrap_err();
-    let d = err.local_media().unwrap();
+    let d = err.diagnostic().unwrap();
     assert_eq!(
         (err.operation(), d.stage, d.input_index, d.tool),
-        (Some("render_image"), LocalStage::Validation, Some(1), None)
+        (Some("write_image"), Stage::Validation, Some(1), None)
     );
     assert_eq!(buffer, sentinel);
     let truncated = &source[..source.len() - 12];
     let err = processor
-        .execute(RenderImage::new(truncated, &mut buffer))
-        .await
-        .unwrap_err();
-    assert_eq!(err.local_media().unwrap().input_index, Some(0));
-    assert_eq!(buffer, sentinel);
-    let err = processor
-        .execute(RenderImage::new(&source, &mut buffer).with_crop(Rect::new(u32::MAX, 1, 4, 4)))
-        .await
-        .unwrap_err();
-    assert_eq!(err.local_media().unwrap().issue, LocalIssue::InvalidRequest);
-    let err = processor
         .execute(
-            RenderImage::new(&source, &mut buffer)
-                .with_encoding(ImageEncoding::Jpeg { quality: 0 }),
+            mediacogs::Image::open(truncated)
+                .png()
+                .to_buffer(&mut buffer),
         )
         .await
         .unwrap_err();
-    assert_eq!(err.local_media().unwrap().issue, LocalIssue::InvalidRequest);
+    assert_eq!(err.diagnostic().unwrap().input_index, Some(0));
+    assert_eq!(buffer, sentinel);
+    let err = processor
+        .execute(
+            mediacogs::Image::open(&source)
+                .crop(Rect::new(u32::MAX, 1, 4, 4))
+                .png()
+                .to_buffer(&mut buffer),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.diagnostic().unwrap().issue, Issue::InvalidRequest);
+    let err = processor
+        .execute(
+            mediacogs::Image::open(&source)
+                .jpeg(0)
+                .to_buffer(&mut buffer),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.diagnostic().unwrap().issue, Issue::InvalidRequest);
     assert_eq!(buffer, sentinel);
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("exists");
     std::fs::write(&dest, &sentinel).unwrap();
     let err = processor
-        .execute(RenderImage::new(&source, &dest))
+        .execute(mediacogs::Image::open(&source).png().to_file(&dest))
         .await
         .unwrap_err();
-    assert_eq!(err.local_media().unwrap().issue, LocalIssue::TargetExists);
+    assert_eq!(err.diagnostic().unwrap().issue, Issue::TargetExists);
     assert_eq!(std::fs::read(&dest).unwrap(), sentinel);
     assert_eq!(dir.path().read_dir().unwrap().count(), 1);
 }
@@ -305,30 +352,27 @@ async fn failures_preserve_destinations() {
 /// A consumer can substitute one typed image operation, including a borrowed buffer destination.
 #[tokio::test]
 async fn image_consumer_can_mock_execute() {
+    use mediacogs::{
+        Execute, Image,
+        image::{EncodeImage, ImageBase, ImageSource},
+    };
     struct Fake;
-    impl ExecuteLocal<RenderImage<'_>> for Fake {
-        async fn execute(&self, req: RenderImage<'_>) -> Result<(), MediaError> {
-            assert!(matches!(req.input(), Some(ImageInput::Buffer(b"input"))));
-            assert_eq!(req.encoding, ImageEncoding::WebP);
-            let ImageOutput::Buffer(out) = req.output else {
-                panic!("expected buffer")
-            };
-            *out = b"verified".to_vec();
-            Ok(())
+    impl Execute<EncodeImage<'_>> for Fake {
+        async fn execute(&self, req: EncodeImage<'_>) -> Result<Vec<u8>, MediaError> {
+            assert!(
+                matches!(req.source(), ImageSource::Image(plan) if matches!(plan.base(), ImageBase::Source(ImageInput::Buffer(b"input"))))
+            );
+            assert_eq!(req.encoding(), ImageEncoding::WebP);
+            Ok(b"verified".to_vec())
         }
     }
-    async fn convert<'a>(
-        processor: &impl ExecuteLocal<RenderImage<'a>>,
-        image: &'a [u8],
-        out: &'a mut Vec<u8>,
-    ) -> Result<(), MediaError> {
-        processor
-            .execute(RenderImage::new(image, out).with_encoding(ImageEncoding::WebP))
-            .await
+    async fn convert(
+        processor: &impl for<'r> Execute<EncodeImage<'r>>,
+        image: &[u8],
+    ) -> Result<Vec<u8>, MediaError> {
+        processor.execute(Image::open(image).webp()).await
     }
-    let mut out = Vec::new();
-    convert(&Fake, b"input", &mut out).await.unwrap();
-    assert_eq!(out, b"verified");
+    assert_eq!(convert(&Fake, b"input").await.unwrap(), b"verified");
 }
 
 /// A broken entropy stream or RIFF payload must never replace an existing buffer with a plausible partial decode.
@@ -340,17 +384,29 @@ async fn rejects_truncated_jpeg_and_webp() {
     }));
     for encoding in [ImageEncoding::Jpeg { quality: 94 }, ImageEncoding::WebP] {
         let mut data = Vec::new();
+        let plan = mediacogs::Image::open(&source);
         processor
-            .execute(RenderImage::new(&source, &mut data).with_encoding(encoding))
+            .execute({
+                (match encoding {
+                    ImageEncoding::Jpeg { quality } => plan.jpeg(quality),
+                    ImageEncoding::WebP => plan.webp(),
+                    _ => plan.png(),
+                })
+                .to_buffer(&mut data)
+            })
             .await
             .unwrap();
         let mut result = vec![23];
         for length in [data.len() / 2, data.len() - 2] {
             let err = processor
-                .execute(RenderImage::new(&data[..length], &mut result))
+                .execute(
+                    mediacogs::Image::open(&data[..length])
+                        .png()
+                        .to_buffer(&mut result),
+                )
                 .await
                 .expect_err("truncated source");
-            assert_eq!(err.local_media().unwrap().input_index, Some(0));
+            assert_eq!(err.diagnostic().unwrap().input_index, Some(0));
             assert_eq!(result, [23]);
         }
     }
@@ -361,25 +417,25 @@ async fn rejects_truncated_jpeg_and_webp() {
 async fn grayscale_jpeg_and_lossy_webp() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let mut gray = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut gray, 100)
-        .encode(&[90; 48], 8, 6, image::ExtendedColorType::L8)
+    ::image::codecs::jpeg::JpegEncoder::new_with_quality(&mut gray, 100)
+        .encode(&[90; 48], 8, 6, ::image::ExtendedColorType::L8)
         .unwrap();
     let processor = ImageProcessor::new();
     let mut encoded = Vec::new();
     processor
-        .execute(RenderImage::new(&gray, &mut encoded))
+        .execute(mediacogs::Image::open(&gray).png().to_buffer(&mut encoded))
         .await
         .unwrap();
-    let pixels = image::load_from_memory(&encoded).unwrap().into_rgba8();
+    let pixels = ::image::load_from_memory(&encoded).unwrap().into_rgba8();
     assert_eq!(pixels.dimensions(), (8, 6));
     assert!(pixels.pixels().all(|p| p.0 == [90, 90, 90, 255]));
     // cwebp's lossy encoding of a solid 16x12 red picture.
     let webp = STANDARD.decode("UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoQAAwAAgA0JaACdLoB+AADsAD+8Oj3/yC5YXXI1/8gP+QH/ID/+PIAAAA=").unwrap();
     processor
-        .execute(RenderImage::new(&webp, &mut encoded))
+        .execute(mediacogs::Image::open(&webp).png().to_buffer(&mut encoded))
         .await
         .unwrap();
-    let pixels = image::load_from_memory(&encoded).unwrap().into_rgba8();
+    let pixels = ::image::load_from_memory(&encoded).unwrap().into_rgba8();
     assert_eq!(pixels.dimensions(), (16, 12));
     assert!(
         pixels
@@ -408,9 +464,9 @@ async fn rejects_malformed_lossless_frame_headers() {
             .execute(ProbeMedia::new(&path))
             .await
             .unwrap_err();
-        let diagnostic = err.local_media().unwrap();
-        assert_eq!(diagnostic.stage, LocalStage::Probe);
-        assert_eq!(diagnostic.issue, LocalIssue::InvalidMedia);
+        let diagnostic = err.diagnostic().unwrap();
+        assert_eq!(diagnostic.stage, Stage::Probe);
+        assert_eq!(diagnostic.issue, Issue::InvalidMedia);
     }
 }
 
@@ -420,36 +476,41 @@ async fn scripted_text_render_uses_the_existing_local_output_boundary() {
     use mediacogs::testing::{Fixture, Media, MediaMock};
     let mock = MediaMock::builder()
         .media(
-            Media::render_text(Fixture::bytes(b"reusable title")).matching(
+            Media::write_image(Fixture::bytes(b"reusable title")).matching(
                 "title, font and output",
                 |r| {
-                    r.text() == "New Delhi"
-                        && r.layout() == &TextBox::tight().with_weight(700)
-                        && r.encoding() == ImageEncoding::Png
+                    matches!(r.encode().source(), ImageSource::Text(title)
+                        if title.text() == "New Delhi" && title.style() == TextBox::tight().weight(700))
+                        && r.encode().encoding() == ImageEncoding::Png
                         && matches!(r.output(), ImageOutput::Buffer(_))
                 },
             ),
         )
         .media(
-            Media::image_thumbnail(Fixture::bytes(b"small")).matching("borrowed thumbnail", |r| {
-                r.max_width == 48 && matches!(r.input, ImageInput::Buffer(b"reusable title"))
+            Media::write_image(Fixture::bytes(b"small")).matching("borrowed thumbnail", |r| {
+                r.encode().bounds() == Some(Canvas::new(48,24)) && matches!(r.encode().source(), ImageSource::Image(plan) if matches!(plan.base(), ImageBase::Source(ImageInput::Buffer(b"reusable title"))))
             }),
         )
         .build()
         .unwrap();
     let mut title = Vec::new();
-    mock.execute(RenderText::new(
-        TextBox::tight().with_weight(700),
-        "New Delhi",
-        &mut title,
-    ))
+    mock.execute(
+        mediacogs::Text::new("New Delhi", TextBox::tight().weight(700))
+            .png()
+            .to_buffer(&mut title),
+    )
     .await
     .unwrap();
     assert_eq!(title, b"reusable title");
     let mut small = vec![];
-    mock.execute(ImageThumbnail::new(&title, &mut small, 48, 24))
-        .await
-        .unwrap();
+    mock.execute(
+        mediacogs::Image::open(&title)
+            .png()
+            .thumbnail(48, 24)
+            .to_buffer(&mut small),
+    )
+    .await
+    .unwrap();
     assert_eq!(small, b"small");
     mock.verify().unwrap();
 }
@@ -457,60 +518,77 @@ async fn scripted_text_render_uses_the_existing_local_output_boundary() {
 #[tokio::test]
 async fn still_masks_preserve_source_alpha_and_reject_missing_channels() {
     use mediacogs::{
-        Canvas, CompareFrames, ImageEncoding, ImageProcessor, Layer, Mask, MaskChannel, RenderImage,
+        Canvas, ImageProcessor, Layer,
+        inspect::CompareFrames,
+        layer::{Mask, MaskChannel},
     };
     let p = ImageProcessor::new();
     let mut matte = vec![];
-    let size = Canvas::exact(16, 16);
-    p.execute(RenderImage::blank(size, &mut matte).with_layer(Layer::color([255, 255, 255, 128])))
-        .await
-        .unwrap();
-    let mut dst = vec![];
-    p.execute(RenderImage::blank(size, &mut dst).with_layer(
-        Layer::color([255, 0, 0, 128]).with_mask(Mask::Image {
-            input: (&matte).into(),
-            channel: MaskChannel::Alpha,
-        }),
-    ))
-    .await
-    .unwrap();
-    let im = image::load_from_memory(&dst).unwrap().into_rgba8();
-    assert_eq!(im[(0, 0)].0, [255, 0, 0, 64]);
-    assert_eq!(
-        p.execute(CompareFrames::new(&dst, &dst)).await.unwrap(),
-        [0.; 4]
-    );
-    let mut jpeg = vec![];
+    let size = Canvas::new(16, 16);
     p.execute(
-        RenderImage::blank(size, &mut jpeg).with_encoding(ImageEncoding::Jpeg { quality: 90 }),
+        mediacogs::Image::blank(size)
+            .layer(Layer::color([255, 255, 255, 128]))
+            .png()
+            .to_buffer(&mut matte),
     )
     .await
     .unwrap();
+    let mut dst = vec![];
+    p.execute(
+        mediacogs::Image::blank(size)
+            .layer(Layer::color([255, 0, 0, 128]).mask(Mask::Image {
+                input: (&matte).into(),
+                channel: MaskChannel::Alpha,
+            }))
+            .png()
+            .to_buffer(&mut dst),
+    )
+    .await
+    .unwrap();
+    let im = ::image::load_from_memory(&dst).unwrap().into_rgba8();
+    assert_eq!(im[(0, 0)].0, [255, 0, 0, 64]);
+    assert_eq!(
+        p.execute(CompareFrames::new(&dst, &dst)).await.unwrap(),
+        mediacogs::inspect::FrameDifference {
+            red: 0.,
+            green: 0.,
+            blue: 0.,
+            alpha: 0.
+        }
+    );
+    let mut jpeg = vec![];
+    p.execute(mediacogs::Image::blank(size).jpeg(90).to_buffer(&mut jpeg))
+        .await
+        .unwrap();
     let before = dst.clone();
     assert!(
         p.execute(
-            RenderImage::blank(size, &mut dst).with_layer(Layer::color([255; 4]).with_mask(
-                Mask::Image {
+            mediacogs::Image::blank(size)
+                .layer(Layer::color([255; 4]).mask(Mask::Image {
                     input: (&jpeg).into(),
                     channel: MaskChannel::Alpha
-                }
-            ))
+                }))
+                .png()
+                .to_buffer(&mut dst)
         )
         .await
         .is_err()
     );
     assert_eq!(before, dst);
-    p.execute(RenderImage::blank(size, &mut dst).with_layer(
-        Layer::color([0, 255, 0, 255]).with_mask(Mask::ChromaKey {
-            color: [0, 255, 0],
-            similarity: 0.01,
-            softness: 0.,
-        }),
-    ))
+    p.execute(
+        mediacogs::Image::blank(size)
+            .layer(Layer::color([0, 255, 0, 255]).mask(Mask::ChromaKey {
+                color: [0, 255, 0],
+                similarity: 0.01,
+                softness: 0.,
+            }))
+            .png()
+            .to_buffer(&mut dst),
+    )
     .await
     .unwrap();
     assert_eq!(
-        image::load_from_memory(&dst).unwrap().into_rgba8()[(0, 0)][3],
+        ::image::load_from_memory(&dst).unwrap().into_rgba8()[(0, 0)][3],
         0
     );
 }

@@ -8,7 +8,7 @@ pub struct Canvas {
 }
 impl Canvas {
     /// Sets the exact output dimensions.
-    pub const fn exact(width: u32, height: u32) -> Self {
+    pub const fn new(width: u32, height: u32) -> Self {
         Self { width, height }
     }
 }

@@ -35,11 +35,11 @@ async fn video_contain_rounds_to_nearest_even_size() {
         &["-c:v", "libx264"],
     )
     .await;
-    let client = MediaProcessorOptions::default().create().await.unwrap();
+    let client = mediacogs::MediaProcessor::system().await.unwrap();
     client
         .execute(
-            TrimVideo::new(&source, &output, 1)
-                .with_fit(Fit::new(Canvas::exact(100, 100), Framing::Contain)),
+            TrimVideo::new(&source, std::time::Duration::from_secs(1), &output)
+                .fit(Fit::new(Canvas::new(100, 100), Framing::Contain)),
         )
         .await
         .unwrap();
@@ -67,14 +67,17 @@ async fn anamorphic_watermark_uses_display_aspect() {
     let output = dir.path().join("marked.png");
     generate(&source, "color=black:s=100x100", &["-frames:v", "1"]).await;
     generate(&logo, "color=white:s=80x40,setsar=2", &["-frames:v", "1"]).await;
-    let client = MediaProcessorOptions::default().create().await.unwrap();
+    let client = mediacogs::MediaProcessor::system().await.unwrap();
     client
         .execute(
-            RenderImage::new(&source, &output).with_layer(
-                Layer::image(&logo)
-                    .at(Anchor::BottomRight)
-                    .with_width(Size::pixels(80)),
-            ),
+            mediacogs::Image::open(&source)
+                .layer(
+                    Layer::image(&logo)
+                        .anchor(Anchor::BottomRight)
+                        .sizing(mediacogs::layer::Sizing::Width(Size::pixels(80))),
+                )
+                .png()
+                .to_file(&output),
         )
         .await
         .unwrap();
@@ -90,7 +93,7 @@ async fn anamorphic_watermark_uses_display_aspect() {
 #[ignore = "requires FFmpeg and ffprobe"]
 async fn exact_frame_padding_preserves_the_picture_and_strips_audio() {
     let dir = tempfile::tempdir().unwrap();
-    let client = MediaProcessorOptions::default().create().await.unwrap();
+    let client = mediacogs::MediaProcessor::system().await.unwrap();
     for (width, height, output_w, output_h) in [
         (1280, 704, 1280, 720),
         (704, 1280, 720, 1280),
@@ -121,11 +124,11 @@ async fn exact_frame_padding_preserves_the_picture_and_strips_audio() {
             ],
         )
         .await;
-        let canvas = Canvas::exact(output_w, output_h);
-        let allowed = [Canvas::exact(width, height), canvas];
-        let trim = TrimVideoFrames::new(&source, &output, 24, 24)
-            .with_padding(canvas)
-            .with_allowed_input_sizes(&allowed);
+        let canvas = Canvas::new(output_w, output_h);
+        let allowed = [Canvas::new(width, height), canvas];
+        let trim = TrimVideoFrames::new(&source, 24, 24, &output)
+            .padding(canvas)
+            .allowed_input_sizes(&allowed);
         client.execute(trim).await.unwrap();
         let info = client.execute(ProbeMedia::new(&output)).await.unwrap();
         let picture = info.picture().unwrap();
@@ -148,32 +151,32 @@ async fn exact_frame_padding_preserves_the_picture_and_strips_audio() {
         }
         let rejected = dir.path().join("rejected");
         for invalid in [
-            TrimVideoFrames::new(&source, &rejected, 24, 24).with_padding(Canvas::exact(32, 32)),
-            TrimVideoFrames::new(&source, &rejected, 24, 24)
-                .with_allowed_input_sizes(&[Canvas::exact(32, 32)]),
+            TrimVideoFrames::new(&source, 24, 24, &rejected).padding(Canvas::new(32, 32)),
+            TrimVideoFrames::new(&source, 24, 24, &rejected)
+                .allowed_input_sizes(&[Canvas::new(32, 32)]),
         ] {
             assert_eq!(
                 client
                     .execute(invalid)
                     .await
                     .unwrap_err()
-                    .local_media()
+                    .diagnostic()
                     .unwrap()
                     .issue,
-                LocalIssue::InvalidRequest
+                Issue::InvalidRequest
             );
             assert!(!rejected.exists());
         }
-        let early_eof = TrimVideoFrames::new(&source, &rejected, 26, 24).with_padding(canvas);
+        let early_eof = TrimVideoFrames::new(&source, 26, 24, &rejected).padding(canvas);
         assert_eq!(
             client
                 .execute(early_eof)
                 .await
                 .unwrap_err()
-                .local_media()
+                .diagnostic()
                 .unwrap()
                 .issue,
-            LocalIssue::FrameCountMismatch {
+            Issue::FrameCountMismatch {
                 expected: 26,
                 actual: 25
             }
@@ -194,7 +197,7 @@ async fn last_frame_honors_display_rotation() {
         &["-c:v", "libx264", "-bf", "3"],
     )
     .await;
-    let processor = MediaProcessorOptions::default().create().await.unwrap();
+    let processor = mediacogs::MediaProcessor::system().await.unwrap();
     for (degrees, w, h) in [
         ("90", 46, 80),
         ("-90", 46, 80),
@@ -212,7 +215,7 @@ async fn last_frame_honors_display_rotation() {
         )
         .await;
         let info = processor.execute(ProbeMedia::new(&clip)).await.unwrap();
-        assert_eq!(info.picture().unwrap().canvas, Some(Canvas::exact(80, 46)));
+        assert_eq!(info.picture().unwrap().canvas, Some(Canvas::new(80, 46)));
         let frames = fixture(
             Command::new("ffmpeg")
                 .args(["-v", "error", "-i"])
@@ -235,7 +238,7 @@ async fn last_frame_honors_display_rotation() {
             .execute(ExtractLastFrame::new(&clip, &dest))
             .await
             .unwrap();
-        let actual = image::load_from_memory(&std::fs::read(dest).unwrap())
+        let actual = ::image::load_from_memory(&std::fs::read(dest).unwrap())
             .unwrap()
             .into_rgb8();
         assert_eq!(actual.dimensions(), (w, h));
@@ -274,21 +277,20 @@ async fn video_thumbnails_select_displayed_frames() {
             .arg(&clip),
     )
     .await;
-    let media = MediaProcessorOptions::default().create().await.unwrap();
+    let media = mediacogs::MediaProcessor::system().await.unwrap();
     let file = dir.path().join("poster");
     media
         .execute(
-            VideoThumbnail::new(&clip, &file, 24, 32)
-                .with_encoding(ImageEncoding::Jpeg { quality: 95 }),
+            VideoThumbnail::new(&clip, 24, 32, &file).encoding(ImageEncoding::Jpeg { quality: 95 }),
         )
         .await
         .unwrap();
     let first = std::fs::read(&file).unwrap();
     assert_eq!(
-        image::guess_format(&first).unwrap(),
-        image::ImageFormat::Jpeg
+        ::image::guess_format(&first).unwrap(),
+        ::image::ImageFormat::Jpeg
     );
-    let pixels = image::load_from_memory(&first).unwrap().into_rgb8();
+    let pixels = ::image::load_from_memory(&first).unwrap().into_rgb8();
     assert_eq!(pixels.dimensions(), (20, 32));
     assert!(pixels.get_pixel(10, 10)[0] < 8);
     let mut buffer = Vec::new();
@@ -301,12 +303,12 @@ async fn video_thumbnails_select_displayed_frames() {
     ] {
         media
             .execute(
-                VideoThumbnail::new(&clip, &mut buffer, 128, 128)
-                    .with_timestamp(Duration::from_nanos(nanos)),
+                VideoThumbnail::new(&clip, 128, 128, &mut buffer)
+                    .timestamp(Duration::from_nanos(nanos)),
             )
             .await
             .unwrap();
-        let pixels = image::load_from_memory(&buffer).unwrap().into_rgb8();
+        let pixels = ::image::load_from_memory(&buffer).unwrap().into_rgb8();
         assert_eq!(pixels.dimensions(), (40, 64));
         assert!(
             pixels.get_pixel(10, 10)[0].abs_diff(red) < 6,
@@ -316,14 +318,11 @@ async fn video_thumbnails_select_displayed_frames() {
     let saved = buffer.clone();
     for stamp in [Duration::from_millis(1250), Duration::MAX] {
         let error = media
-            .execute(VideoThumbnail::new(&clip, &mut buffer, 40, 64).with_timestamp(stamp))
+            .execute(VideoThumbnail::new(&clip, 40, 64, &mut buffer).timestamp(stamp))
             .await
             .unwrap_err();
         assert_eq!(error.operation(), Some("video_thumbnail"));
-        assert_eq!(
-            error.local_media().unwrap().issue,
-            LocalIssue::InvalidRequest
-        );
+        assert_eq!(error.diagnostic().unwrap().issue, Issue::InvalidRequest);
         assert_eq!(buffer, saved);
     }
 }

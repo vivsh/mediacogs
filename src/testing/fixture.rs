@@ -1,8 +1,8 @@
 //! Caller-owned prerecorded outputs. A failed load cannot replace a buffer.
 use super::engine::mismatch;
 use crate::{
-    ImageOutput, LocalStage, MediaError,
-    processing::{io_error, publish_fixture},
+    MediaError,
+    processing::{ImageOutput, Stage, io_error, publish_fixture},
 };
 use std::path::PathBuf;
 
@@ -23,11 +23,15 @@ impl Fixture {
     pub fn bytes(value: impl Into<Vec<u8>>) -> Self {
         Self::Bytes(value.into())
     }
-    pub(super) async fn publish(self, output: ImageOutput<'_>) -> Result<(), MediaError> {
-        let io = |err| io_error("mock_fixture", LocalStage::Render, err);
+    pub(super) async fn publish(
+        self,
+        op: &'static str,
+        output: ImageOutput<'_>,
+    ) -> Result<(), MediaError> {
+        let io = |err| io_error(op, Stage::Render, err);
         match output {
             ImageOutput::File(path) => {
-                publish_fixture("mock_fixture", path, async |staged| {
+                publish_fixture(op, path, async |staged| {
                     match self {
                         Self::File(source) => {
                             tokio::fs::copy(source, staged).await.map_err(io)?;
@@ -39,16 +43,22 @@ impl Fixture {
                 .await
             }
             ImageOutput::Buffer(output) => {
-                let bytes = match self {
-                    Self::File(source) => tokio::fs::read(source).await.map_err(io)?,
-                    Self::Bytes(bytes) => bytes,
-                };
-                if bytes.is_empty() {
-                    return Err(mismatch("mock fixture must be nonempty"));
-                }
-                *output = bytes;
+                *output = self.read(op).await?;
                 Ok(())
             }
         }
+    }
+
+    pub(super) async fn read(self, op: &'static str) -> Result<Vec<u8>, MediaError> {
+        let bytes = match self {
+            Self::File(source) => tokio::fs::read(source)
+                .await
+                .map_err(|e| io_error(op, Stage::Render, e))?,
+            Self::Bytes(bytes) => bytes,
+        };
+        if bytes.is_empty() {
+            return Err(mismatch("mock fixture must be nonempty"));
+        }
+        Ok(bytes)
     }
 }

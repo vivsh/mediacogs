@@ -8,7 +8,7 @@ use super::{
 };
 use crate::MediaError;
 use std::{fmt::Write, path::Path, process::Command};
-const OP: &str = "render_audio";
+const OP: &str = RenderAudio::OPERATION;
 pub(super) const SOURCE_FORMAT: &str =
     "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo";
 /// Decode through the required source sample using the same resampler as the mix.
@@ -37,12 +37,9 @@ async fn check_source(
             "s16le",
             "pipe:1",
         ]);
-    let sample = r
-        .run(op, LocalStage::Validation, Tool::Ffmpeg, cmd, 4)
-        .await?;
+    let sample = r.run(op, Stage::Validation, Tool::Ffmpeg, cmd, 4).await?;
     if sample.len() != 4 {
-        let mut diagnostic =
-            LocalMediaDiagnostic::new(LocalStage::Validation, LocalIssue::InvalidRequest);
+        let mut diagnostic = Diagnostic::new(Stage::Validation, Issue::InvalidRequest);
         diagnostic.input_index = Some(input);
         return Err(diagnostic.error(op, format!("Audio placement input {input} requires {required} decoded samples at 48 kHz but ends earlier")));
     }
@@ -66,7 +63,7 @@ async fn prefix_samples(
         ))
         .args(["-c:a", "pcm_s16le", "-f", "null", "-"]);
     let data = r
-        .run(op, LocalStage::Validation, Tool::Ffmpeg, cmd, 16384)
+        .run(op, Stage::Validation, Tool::Ffmpeg, cmd, 16384)
         .await?;
     let us = tools::progress_value(&data, op, "out_time_us=")?;
     let n = AudioTime::Duration(std::time::Duration::from_micros(us)).resolve(op)?;
@@ -82,30 +79,33 @@ fn envelope(
     length: u64,
     entry: u64,
     exit: u64,
+    op: &'static str,
 ) -> Result<(), MediaError> {
     let rate = 48000;
     let bad = |_| invalid(OP, "cannot format gain automation");
     if track.ramps.is_empty() {
         write!(graph, "volume={}dB,", track.gain_db).map_err(bad)?;
     } else {
-        let mut gain = track.gain_db.to_string();
+        let mut curve = track.gain_db.to_string();
         for ramp in &track.ramps {
-            let since = format!("(t*{rate}-{})", ramp.start_sample);
-            let value = if ramp.duration_samples == 0 {
+            let start_sample = ramp.start.resolve(op)?;
+            let duration_samples = ramp.duration.resolve(op)?;
+            let since = format!("(t*{rate}-{})", start_sample);
+            let value = if duration_samples == 0 {
                 ramp.to_db.to_string()
             } else {
                 format!(
                     "({})+({})*min(1,{since}/{})",
                     ramp.from_db,
                     ramp.to_db - ramp.from_db,
-                    ramp.duration_samples
+                    duration_samples
                 )
             };
-            gain = format!("if(lt(t*{rate},{}),{gain},{value})", ramp.start_sample);
+            curve = format!("if(lt(t*{rate},{}),{curve},{value})", start_sample);
         }
         write!(
             graph,
-            "asetnsamples=n={}:p=0,volume='pow(10,({gain})/20)':eval=frame,",
+            "asetnsamples=n={}:p=0,volume='pow(10,({curve})/20)':eval=frame,",
             rate / 1000
         )
         .map_err(bad)?;
@@ -120,11 +120,21 @@ fn envelope(
 }
 
 impl private::Sealed for RenderAudio<'_> {}
-impl LocalRequest for RenderAudio<'_> {
+impl Request for RenderAudio<'_> {
     type Output = ();
+    const OPERATION: &'static str = "render_audio";
 }
-impl ExecuteLocal<RenderAudio<'_>> for MediaProcessor {
+impl Execute<RenderAudio<'_>> for MediaProcessor {
     async fn execute(&self, req: RenderAudio<'_>) -> Result<(), MediaError> {
+        if let AudioEncoding::Mp3 { bitrate_kbps: b } = req.encoding
+            && !matches!(
+                b,
+                32 | 40 | 48 | 56 | 64 | 80 | 96 | 112 | 128 | 160 | 192 | 224 | 256 | 320
+            )
+        {
+            return Err(invalid(OP, "unsupported MP3 bitrate").before_publication());
+        }
+        validate_mix(req.mix, OP).map_err(MediaError::before_publication)?;
         tools::render(OP, req.output, async |path| {
             let mut cmd = tools::command(Tool::Ffmpeg);
             let mut graph = String::new();
@@ -136,12 +146,6 @@ impl ExecuteLocal<RenderAudio<'_>> for MediaProcessor {
                     MediaProfile::WavPcm24Stereo48Khz
                 }
                 AudioEncoding::Mp3 { bitrate_kbps: b } => {
-                    if !matches!(
-                        b,
-                        32 | 40 | 48 | 56 | 64 | 80 | 96 | 112 | 128 | 160 | 192 | 224 | 256 | 320
-                    ) {
-                        return Err(invalid(OP, "unsupported MP3 bitrate"));
-                    }
                     tools::check_list(self, OP, Tool::Ffmpeg, "-encoders", &["libmp3lame"]).await?;
                     cmd.args(["-c:a", "libmp3lame", "-b:a", &format!("{b}k"), "-f", "mp3"]);
                     MediaProfile::Audio
@@ -164,8 +168,9 @@ pub(super) async fn encode(
     mix: Option<&AudioMix<'_>>,
 ) -> Result<(), MediaError> {
     let expected = mix.map_or(0, |m| {
-        m.clips
+        m.sequence
             .iter()
+            .map(|(_, clip)| clip)
             .chain(m.placements.iter().map(|(_, c)| c))
             .flat_map(|c| &c.effects)
             .chain(&m.effects)
@@ -173,7 +178,7 @@ pub(super) async fn encode(
             .count()
     });
     let records = r
-        .run(op, LocalStage::Render, Tool::Ffmpeg, cmd, expected * 256)
+        .run(op, Stage::Render, Tool::Ffmpeg, cmd, expected * 256)
         .await?;
     if records
         .split(|b| *b == b'\n')
@@ -196,6 +201,51 @@ fn positive(t: AudioTime, op: &'static str) -> Result<u64, MediaError> {
     }
     Ok(n)
 }
+fn validate_effects(
+    fx: &[AudioEffect<'_>],
+    clip: bool,
+    op: &'static str,
+) -> Result<(), MediaError> {
+    if fx.len() > 32 {
+        return Err(invalid(op, "at most 32 audio effects per chain"));
+    }
+    for (index, &effect) in fx.iter().enumerate() {
+        use AudioEffect::*;
+        let hz_ok = |hz| (1..24000).contains(&hz);
+        let valid = match effect {
+            HighPass { hz } | LowPass { hz } => hz_ok(hz),
+            Equalizer { hz, q, gain_db } => {
+                hz_ok(hz) && (0.01..=100.).contains(&q) && gain(gain_db)
+            }
+            Compressor {
+                threshold_db,
+                ratio,
+                attack,
+                release,
+            } => {
+                (-60.0..=0.).contains(&threshold_db)
+                    && (1.0..=20.).contains(&ratio)
+                    && (0.01..=2000.).contains(&(attack.as_secs_f64() * 1000.))
+                    && (0.01..=9000.).contains(&(release.as_secs_f64() * 1000.))
+            }
+            Limiter { peak_db } => (-24.0..=0.).contains(&peak_db),
+            Normalize { lufs, true_peak_db } => {
+                (-70.0..=-5.).contains(&lufs) && (-9.0..=0.).contains(&true_peak_db)
+            }
+            Tempo { factor } => clip && (0.5..=2.).contains(&factor),
+            Pitch { semitones } => (-12.0..=12.).contains(&semitones),
+            Echo { delay, decay } => {
+                (1..=90000).contains(&delay.as_millis()) && (0.0..=1.).contains(&decay)
+            }
+            Reverb { wet, .. } => (0.0..=1.).contains(&wet),
+        };
+        if !valid {
+            return Err(invalid(op, "invalid audio effect controls")
+                .at_input(crate::error::InputLocation::Effect(index)));
+        }
+    }
+    Ok(())
+}
 fn filters(
     fx: &[AudioEffect<'_>],
     length: Option<u64>,
@@ -205,18 +255,12 @@ fn filters(
     input: &mut usize,
 ) -> Result<Option<u64>, MediaError> {
     let mut len = length;
-    if fx.len() > 32 {
-        return Err(invalid(op, "at most 32 audio effects per chain"));
-    }
     for &effect in fx {
         use AudioEffect::*;
-        let hz_ok = |x| (1..24000).contains(&x);
         let filter = match effect {
-            HighPass { hz } if hz_ok(hz) => format!("highpass=f={hz}"),
-            LowPass { hz } if hz_ok(hz) => format!("lowpass=f={hz}"),
-            Equalizer { hz, q, gain_db }
-                if hz_ok(hz) && (0.01..=100.).contains(&q) && gain(gain_db) =>
-            {
+            HighPass { hz } => format!("highpass=f={hz}"),
+            LowPass { hz } => format!("lowpass=f={hz}"),
+            Equalizer { hz, q, gain_db } => {
                 format!("equalizer=f={hz}:t=q:w={q}:g={gain_db}")
             }
             Compressor {
@@ -224,11 +268,7 @@ fn filters(
                 ratio,
                 attack,
                 release,
-            } if (-60.0..=0.).contains(&threshold_db)
-                && (1.0..=20.).contains(&ratio)
-                && (0.01..=2000.).contains(&(attack.as_secs_f64() * 1000.))
-                && (0.01..=9000.).contains(&(release.as_secs_f64() * 1000.)) =>
-            {
+            } => {
                 format!(
                     "acompressor=threshold={}:ratio={ratio}:attack={}:release={}",
                     10f64.powf(threshold_db as f64 / 20.),
@@ -236,19 +276,17 @@ fn filters(
                     release.as_secs_f64() * 1000.
                 )
             }
-            Limiter { peak_db } if (-24.0..=0.).contains(&peak_db) => format!(
+            Limiter { peak_db } => format!(
                 "alimiter=limit={}:level=0:latency=1",
                 10f64.powf(peak_db as f64 / 20.)
             ),
-            Normalize { lufs, true_peak_db }
-                if (-70.0..=-5.).contains(&lufs) && (-9.0..=0.).contains(&true_peak_db) =>
-            {
+            Normalize { lufs, true_peak_db } => {
                 // The side branch stops after the first integrated measurement above the EBU gate.
                 format!(
                     "asplit=2[measure][signal];[measure]ebur128=metadata=1,ametadata=mode=select:key=lavfi.r128.I:value=-70:function=expr:expr='gt(VALUE1,VALUE2)',atrim=end_sample=1,ametadata=print:key=lavfi.r128.I:file=-,anullsink;[signal]loudnorm=I={lufs}:TP={true_peak_db},{SOURCE_FORMAT}"
                 )
             }
-            Tempo { factor } if (0.5..=2.).contains(&factor) => {
+            Tempo { factor } => {
                 let n = len.ok_or_else(|| invalid(op, "tempo is a clip-only effect"))?;
                 let target = (n as f64 / factor).round() as u64;
                 if target == 0 || target > i64::MAX as u64 {
@@ -257,23 +295,20 @@ fn filters(
                 len = Some(target);
                 format!("atempo={factor},apad=whole_len={target},atrim=end_sample={target}")
             }
-            Pitch { semitones } if (-12.0..=12.).contains(&semitones) => {
+            Pitch { semitones } => {
                 let rate = (48000. * 2f64.powf(semitones / 12.)).round();
                 format!("asetrate={rate},aresample=48000,atempo={}", 48000. / rate)
             }
-            Echo { delay, decay }
-                if (1..=90000).contains(&delay.as_millis()) && (0.0..=1.).contains(&decay) =>
-            {
+            Echo { delay, decay } => {
                 format!("aecho=1:1:{}:{decay}", delay.as_secs_f64() * 1000.)
             }
-            Reverb { impulse, wet } if (0.0..=1.).contains(&wet) => {
+            Reverb { impulse, wet } => {
                 let i = *input;
                 tools::input(cmd, AUDIO, impulse, op)?;
                 *input += 1;
                 graph.push_str(&format!(",asplit=2[dry{i}][wet{i}];[{i}:a:0]{SOURCE_FORMAT}[ir{i}];[wet{i}][ir{i}]afir=maxir=10:dry=1:wet=1[conv{i}];[dry{i}][conv{i}]amix=inputs=2:weights='{} {wet}':normalize=0:duration=first",1.-wet));
                 continue;
             }
-            _ => return Err(invalid(op, "invalid audio effect controls")),
         };
         graph.push(',');
         graph.push_str(&filter);
@@ -289,14 +324,17 @@ fn filters(
     Ok(len)
 }
 
-async fn selection(
-    r: &impl Runner,
+fn bounded_loop(samples: u64, op: &'static str) -> Result<u64, MediaError> {
+    if samples > 48000 * 120 {
+        return Err(invalid(op, "loop period exceeds 120 seconds"));
+    }
+    Ok(samples)
+}
+
+fn selection_options(
     clip: &AudioClip<'_>,
-    index: usize,
     op: &'static str,
-    need_len: bool,
-    graph: &mut String,
-) -> Result<Option<u64>, MediaError> {
+) -> Result<(Option<std::ops::Range<u64>>, Option<u64>), MediaError> {
     let trim = clip
         .trim
         .clone()
@@ -305,20 +343,22 @@ async fn selection(
     if trim.as_ref().is_some_and(|s| s.is_empty()) {
         return Err(invalid(op, "empty or reversed source selection"));
     }
-    let cap = clip.max_duration.map(|t| positive(t, op)).transpose()?;
+    let cap = clip.limit.map(|t| positive(t, op)).transpose()?;
+    Ok((trim, cap))
+}
+
+async fn selection(
+    r: &impl Runner,
+    clip: &AudioClip<'_>,
+    index: usize,
+    op: &'static str,
+    need_len: bool,
+    graph: &mut String,
+) -> Result<Option<u64>, MediaError> {
+    let (trim, cap) = selection_options(clip, op)?;
     let mut len = trim.as_ref().map(|v| v.end - v.start);
-    let bounded = |n| {
-        if n > 48000 * 120 {
-            Err(invalid(op, "loop period exceeds 120 seconds"))
-        } else {
-            Ok(n)
-        }
-    };
     if let Some(AudioLoop::First(p)) = clip.repeat {
-        let size = bounded(positive(p, op)?)?;
-        if trim.is_none() {
-            return Err(invalid(op, "a loop period requires a finite trim range"));
-        }
+        let size = bounded_loop(positive(p, op)?, op)?;
         check_source(r, clip.input, size, op, index).await?;
         graph.push_str(&format!(",aloop=loop=-1:size={size}"));
     } else if let Some(s) = &trim {
@@ -342,7 +382,7 @@ async fn selection(
         ))
     }
     if let Some(repeat @ (AudioLoop::Selected(_) | AudioLoop::Seamless { .. })) = clip.repeat {
-        let mut size = bounded(len.ok_or_else(|| invalid(op, "missing loop extent"))?)?;
+        let mut size = bounded_loop(len.ok_or_else(|| invalid(op, "missing loop extent"))?, op)?;
         let duration = match repeat {
             AudioLoop::Selected(t) => t,
             AudioLoop::Seamless { duration, overlap } => {
@@ -385,31 +425,34 @@ fn validate_automation(
     }
     let mut previous = 0;
     for ramp in &c.ramps {
-        if ramp.start_sample < previous
-            || ramp.start_sample > length
-            || !gain(ramp.from_db)
-            || !gain(ramp.to_db)
-        {
+        let start = ramp.start.resolve(op)?;
+        ramp.duration.resolve(op)?;
+        if start < previous || start > length || !gain(ramp.from_db) || !gain(ramp.to_db) {
             return Err(invalid(op, "invalid gain automation"));
         }
-        previous = ramp.start_sample;
+        previous = start;
     }
     Ok((entry, exit))
 }
 fn joins(mix: &AudioMix<'_>, op: &'static str) -> Result<Vec<(u64, FadeCurve)>, MediaError> {
-    let mut joins = vec![(0, FadeCurve::Linear); mix.clips.len() + 1];
-    for &(i, AudioTransition::Crossfade { duration, curve }) in &mix.transitions {
-        if i >= mix.clips.len().saturating_sub(1) || joins[i + 1].0 != 0 {
-            return Err(invalid(
-                op,
-                "duplicate or unavailable audio transition boundary",
-            ));
+    if !(1..=256).contains(&(mix.sequence.len() + mix.placements.len())) {
+        return Err(invalid(op, "audio mix requires 1 to 256 sources"));
+    }
+    let mut joins = vec![(0, FadeCurve::Linear); mix.sequence.len() + 1];
+    for (i, (transition, _)) in mix.sequence.iter().enumerate() {
+        let Some(AudioTransition::Crossfade { duration, curve }) = *transition else {
+            continue;
+        };
+        if i == 0 {
+            return Err(invalid(op, "audio crossfade requires a preceding clip")
+                .at_input(crate::error::InputLocation::AudioClip(i)));
         }
-        let n = positive(duration, op)?;
+        let locate = |e: MediaError| e.at_input(crate::error::InputLocation::AudioClip(i));
+        let n = positive(duration, op).map_err(locate)?;
         if n > i32::MAX as u64 {
-            return Err(invalid(op, "crossfade exceeds sample limit"));
+            return Err(locate(invalid(op, "crossfade exceeds sample limit")));
         }
-        joins[i + 1] = (n, curve)
+        joins[i] = (n, curve);
     }
     Ok(joins)
 }
@@ -447,6 +490,43 @@ fn join(
     }
 }
 /// Emit a stereo mix directly into either render graph. Return the next free tool input.
+/// Verify requested controls without opening a source, even for a silent delivery.
+pub(super) fn validate_mix(mix: &AudioMix<'_>, op: &'static str) -> Result<(), MediaError> {
+    joins(mix, op)?;
+    for (index, (_, clip)) in mix.sequence.iter().enumerate() {
+        validate_clip(clip, op)
+            .map_err(|e| e.at_input(crate::error::InputLocation::AudioClip(index)))?;
+    }
+    for (index, (start, clip)) in mix.placements.iter().enumerate() {
+        let location = crate::error::InputLocation::Placement(index);
+        start.resolve(op).map_err(|e| e.at_input(location))?;
+        validate_clip(clip, op).map_err(|e| e.at_input(location))?;
+    }
+    validate_effects(&mix.effects, false, op)
+}
+
+fn validate_clip(clip: &AudioClip<'_>, op: &'static str) -> Result<(), MediaError> {
+    let (trim, _) = selection_options(clip, op)?;
+    match clip.repeat {
+        Some(AudioLoop::First(period)) => {
+            bounded_loop(positive(period, op)?, op)?;
+            if trim.is_none() {
+                return Err(invalid(op, "a loop period requires a finite trim range"));
+            }
+        }
+        Some(AudioLoop::Selected(duration)) => {
+            positive(duration, op)?;
+        }
+        Some(AudioLoop::Seamless { duration, overlap }) => {
+            positive(duration, op)?;
+            positive(overlap, op)?;
+        }
+        None => {}
+    }
+    validate_automation(clip, u64::MAX, op)?;
+    validate_effects(&clip.effects, true, op)
+}
+
 pub(super) async fn append(
     r: &impl Runner,
     op: &'static str,
@@ -457,24 +537,26 @@ pub(super) async fn append(
     movie: Option<(u64, bool)>,
 ) -> Result<usize, MediaError> {
     let (cmd, graph) = nodes;
-    let seq = mix.clips.len();
-    let count = seq + mix.placements.len();
-    if !(1..=256).contains(&count) {
-        return Err(invalid(op, "audio mix requires 1 to 256 sources"));
-    }
+    let seq = mix.sequence.len();
     let boundaries = joins(mix, op)?;
+    let has_transitions = boundaries.iter().any(|&(n, _)| n != 0);
     let mut input = first;
     let mut elapsed = 0u64;
     let mut duration = 0u64;
     let mut labels = String::new();
     let sources = mix
-        .clips
+        .sequence
         .iter()
-        .map(|c| (AudioTime::Samples(0), c))
+        .map(|(_, clip)| (AudioTime::Samples(0), clip))
         .chain(mix.placements.iter().map(|(t, c)| (*t, c)));
     for (i, (at, clip)) in sources.enumerate() {
         let index = first + omitted + i;
-        let indexed = |e: MediaError| e.with_local_input_index(index);
+        let location = if i < seq {
+            crate::error::InputLocation::AudioClip(i)
+        } else {
+            crate::error::InputLocation::Placement(i - seq)
+        };
+        let indexed = |e: MediaError| e.with_local_input_index(index).at_input(location);
         let start = at.resolve(op).map_err(indexed)?;
         tools::input(cmd, AUDIO, clip.input, op).map_err(indexed)?;
         if !graph.is_empty() {
@@ -487,7 +569,7 @@ pub(super) async fn append(
             clip,
             index,
             op,
-            movie.is_some() || !mix.transitions.is_empty() || !mix.effects.is_empty(),
+            movie.is_some() || has_transitions || !mix.effects.is_empty(),
             graph,
         )
         .await
@@ -497,7 +579,7 @@ pub(super) async fn append(
             .unwrap_or(0);
         let (entry, exit) = validate_automation(clip, len, op).map_err(indexed)?;
         graph.push(',');
-        envelope(graph, clip, len, entry, exit)?;
+        envelope(graph, clip, len, entry, exit, op).map_err(indexed)?;
         graph.push_str(&format!("adelay={start}S:all=1[m{i}]"));
         let end = if i < seq {
             let (overlap, curve) = boundaries[i];
@@ -530,13 +612,6 @@ pub(super) async fn append(
         graph.push_str(&format!(
             "{labels}amix=inputs={tracks}:duration=longest:normalize=0"
         ));
-        if mix
-            .effects
-            .iter()
-            .any(|fx| matches!(fx, AudioEffect::Tempo { .. }))
-        {
-            return Err(invalid(op, "tempo requires a clip"));
-        }
         filters(&mix.effects, Some(duration), op, graph, cmd, &mut input)?;
         graph.push_str("[bus];");
         labels = "[bus]".into();

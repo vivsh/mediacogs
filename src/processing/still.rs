@@ -2,7 +2,7 @@
 #[cfg(feature = "ffmpeg")]
 use super::MediaProcessor;
 use super::{
-    Fit, Framing, ImageEncoding, ImageInput, ImageOutput, Rect, RenderImage,
+    Fit, Framing, ImageBase, ImageEncoding, ImageInput, ImageOutput, Layer, Rect,
     diagnostic::*,
     image::{invalid, still_size},
     layer, publish as tools, still_codec as codec,
@@ -13,8 +13,6 @@ use std::{
     fs::File,
     io::{BufWriter, Cursor, Write},
 };
-
-const OP: &str = "render_image";
 
 /// Check crop edges using subtraction so extreme caller-supplied coordinates cannot wrap.
 pub(crate) fn checked_crop(
@@ -141,95 +139,145 @@ pub(super) async fn decode_source(
     index: usize,
     op: &'static str,
 ) -> Result<RgbaImage, MediaError> {
-    #[cfg(feature = "ffmpeg")]
-    let staged = match processor {
-        Some(processor) => super::lossless_jpeg::normalize(processor, input, index).await?,
-        None => None,
-    };
-    #[cfg(feature = "ffmpeg")]
-    let input = staged.as_ref().map_or(input, |(_, path)| path.into());
-    codec::decode(op, LocalStage::Validation, index, input, None)
-        .await
-        .map(|(pixels, _)| pixels)
+    decode_with_aspect(
+        #[cfg(feature = "ffmpeg")]
+        processor,
+        input,
+        index,
+        op,
+    )
+    .await
+    .map(|(pixels, _)| pixels)
 }
 
-/// Decode inputs, check source-dependent constraints, and verify the staged output before publication.
-pub(super) async fn render(
+/// Decode straight-alpha pixels and the source pixel aspect ratio.
+pub(super) async fn decode_with_aspect(
     #[cfg(feature = "ffmpeg")] processor: Option<&MediaProcessor>,
-    req: RenderImage<'_>,
-) -> Result<(), MediaError> {
-    validate_encoding(OP, req.encoding)?;
-    let src = match req.base {
-        super::image::Base::Image(input) => {
-            decode_source(
-                #[cfg(feature = "ffmpeg")]
-                processor,
-                input,
-                0,
-                OP,
-            )
-            .await?
-        }
-        super::image::Base::Blank(canvas) => {
-            let (w, h) = still_size(canvas, OP)?;
-            codec::blocking(OP, LocalStage::Render, None, move || {
-                Ok(RgbaImage::new(w, h))
-            })
-            .await?
+    input: ImageInput<'_>,
+    index: usize,
+    op: &'static str,
+) -> Result<(RgbaImage, f64), MediaError> {
+    #[cfg(feature = "ffmpeg")]
+    if let Some(processor) = processor
+        && let Some(decoded) = super::lossless_jpeg::normalize(processor, input, index, op).await?
+    {
+        return Ok(decoded);
+    }
+    codec::decode(op, Stage::Validation, index, input, None).await
+}
+
+/// Composite borrowed layers into one raster without encoding an intermediate image.
+pub(super) async fn raster(
+    #[cfg(feature = "ffmpeg")] processor: Option<&MediaProcessor>,
+    base: ImageBase<'_>,
+    crop: Option<Rect>,
+    target: Option<Fit>,
+    layers: &[Layer<'_>],
+    op: &'static str,
+) -> Result<(RgbaImage, (u32, u32)), MediaError> {
+    for (index, layer) in layers.iter().enumerate() {
+        validate_layer(op, layer, index + 1)
+            .map_err(|e| e.at_input(InputLocation::Layer(index)))?;
+    }
+    if let Some(fit) = target {
+        still_size(fit.canvas, op)?;
+    }
+    if crop.is_some_and(|r| r.width == 0 || r.height == 0) {
+        return Err(invalid(op, "crop dimensions must be positive"));
+    }
+    let src = match base {
+        ImageBase::Source(input) => decode_source(
+            #[cfg(feature = "ffmpeg")]
+            processor,
+            input,
+            0,
+            op,
+        )
+        .await
+        .map_err(|e| e.at_input(InputLocation::Base))?,
+        ImageBase::Blank(canvas) => {
+            let (w, h) = still_size(canvas, op)?;
+            codec::blocking(op, Stage::Render, None, move || Ok(RgbaImage::new(w, h))).await?
         }
     };
     let mut expected = src.dimensions();
-    if let Some(c) = &req.crop {
-        checked_crop(OP, c, expected)?;
+    if let Some(c) = &crop {
+        checked_crop(op, c, expected)?;
         expected = (c.width, c.height);
     }
-    if let Some(Fit { canvas, .. }) = req.fit {
-        expected = still_size(canvas, OP)?;
+    if let Some(Fit { canvas, .. }) = target {
+        expected = (canvas.width, canvas.height);
     }
     let (w, h) = expected;
-    let mut picture = codec::blocking(OP, LocalStage::Render, None, move || {
-        let mut picture = match req.crop {
+    let mut picture = codec::blocking(op, Stage::Render, None, move || {
+        let mut picture = match crop {
             Some(c) => imageops::crop_imm(&src, c.x, c.y, c.width, c.height).to_image(),
             None => src,
         };
-        if let Some(f) = req.fit {
+        if let Some(f) = target {
             picture = fit(picture, w, h, f.framing)?;
         }
         Ok(picture)
     })
     .await?;
-    for (index, layer) in req.layers.into_iter().enumerate() {
+    for (index, layer) in layers.iter().enumerate() {
         let input_index = index + 1;
-        #[cfg(feature = "ffmpeg")]
-        if layer.motion.is_some() {
-            return Err(
-                invalid(OP, "motion requires video output").with_local_input_index(input_index)
-            );
-        }
-        if layer.range.is_some() || layer.fade_in != 0 || layer.fade_out != 0 {
-            return Err(invalid(OP, "layer ranges and fades require a video output")
-                .with_local_input_index(input_index));
-        }
-        layer
-            .validate()
-            .map_err(|reason| invalid(OP, reason).with_local_input_index(input_index))?;
         let mode = layer.blend;
         let layer = layer::prepare(
             #[cfg(feature = "ffmpeg")]
             processor,
             layer,
             expected,
-            OP,
+            op,
             input_index,
         )
-        .await?;
-        picture = codec::blocking(OP, LocalStage::Render, Some(input_index), move || {
+        .await
+        .map_err(|e| e.at_input(InputLocation::Layer(index)))?;
+        picture = codec::blocking(op, Stage::Render, Some(input_index), move || {
             super::blend::composite(mode, &mut picture, &layer.pixels, layer.x, layer.y);
             Ok(picture)
         })
         .await?;
     }
-    publish(OP, req.output, req.encoding, picture, expected).await
+    Ok((picture, expected))
+}
+
+/// Reject video-only layer controls and malformed still options before opening the source.
+fn validate_layer(
+    op: &'static str,
+    layer: &Layer<'_>,
+    input_index: usize,
+) -> Result<(), MediaError> {
+    #[cfg(feature = "ffmpeg")]
+    if layer.motion.is_some() {
+        return Err(invalid(op, "motion requires video output").with_local_input_index(input_index));
+    }
+    #[cfg(feature = "ffmpeg")]
+    if layer.range.is_some() || layer.fade_in != 0 || layer.fade_out != 0 {
+        return Err(invalid(op, "layer ranges and fades require a video output")
+            .with_local_input_index(input_index));
+    }
+    layer
+        .validate()
+        .map_err(|reason| invalid(op, reason).with_local_input_index(input_index))?;
+    #[cfg(feature = "ffmpeg")]
+    if matches!(layer.content, layer::Content::Video { .. }) {
+        return Err(
+            invalid(op, "moving layers require a video output").with_local_input_index(input_index)
+        );
+    }
+    #[cfg(feature = "ffmpeg")]
+    if matches!(layer.content, layer::Content::Subtitles { .. }) {
+        return Err(
+            invalid(op, "subtitle tracks require video output").with_local_input_index(input_index)
+        );
+    }
+    #[cfg(feature = "ffmpeg")]
+    if matches!(layer.mask, Some(super::Mask::Video { .. })) {
+        return Err(invalid(op, "video masks require a moving timeline")
+            .with_local_input_index(input_index));
+    }
+    Ok(())
 }
 
 /// Encode the finished pixels, flattening transparency onto white for JPEG.
@@ -289,7 +337,7 @@ pub(super) async fn publish(
         ImageOutput::File(path) => {
             tools::render(op, path, async move |staged| {
                 let target = staged.to_owned();
-                let format = codec::blocking(op, LocalStage::Render, None, move || {
+                let format = codec::blocking(op, Stage::Render, None, move || {
                     let mut writer = BufWriter::new(File::create_new(target)?);
                     let format = encode(&mut writer, picture, encoding)?;
                     writer.flush()?;
@@ -301,20 +349,29 @@ pub(super) async fn publish(
             .await
         }
         ImageOutput::Buffer(target) => {
-            let (bytes, format) = codec::blocking(op, LocalStage::Render, None, move || {
-                let mut bytes = Vec::new();
-                let format = encode(&mut bytes, picture, encoding)?;
-                Ok((bytes, format))
-            })
-            .await?;
-            let verified = tokio::task::spawn_blocking(move || {
-                codec::verify(op, Cursor::new(&bytes), format, expected)?;
-                Ok(bytes)
-            })
-            .await
-            .map_err(|e| io_error(op, LocalStage::Verification, std::io::Error::other(e)))?;
-            *target = verified?;
+            *target = encode_bytes(op, encoding, picture, expected).await?;
             Ok(())
         }
     }
+}
+
+/// Encode and verify one owned byte vector before handing it to the caller.
+pub(super) async fn encode_bytes(
+    op: &'static str,
+    encoding: ImageEncoding,
+    picture: RgbaImage,
+    expected: (u32, u32),
+) -> Result<Vec<u8>, MediaError> {
+    let (bytes, format) = codec::blocking(op, Stage::Render, None, move || {
+        let mut bytes = Vec::new();
+        let format = encode(&mut bytes, picture, encoding)?;
+        Ok((bytes, format))
+    })
+    .await?;
+    tokio::task::spawn_blocking(move || {
+        codec::verify(op, Cursor::new(&bytes), format, expected)?;
+        Ok(bytes)
+    })
+    .await
+    .map_err(|e| io_error(op, Stage::Verification, std::io::Error::other(e)))?
 }

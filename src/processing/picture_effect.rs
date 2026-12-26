@@ -58,6 +58,39 @@ pub enum Effect<'a> {
         path: &'a Path,
     },
 }
+/// Reject effect controls that cannot be repaired by resolving the timeline.
+pub(super) fn validate(
+    effects: &[(Option<Rect>, Effect<'_>)],
+    canvas: Option<(u32, u32)>,
+    limit: Option<u64>,
+) -> Result<(), MediaError> {
+    use crate::error::InputLocation;
+    use Effect::*;
+    for (index, &(rect, effect)) in effects.iter().enumerate() {
+        let locate = |error: MediaError| error.at_input(InputLocation::Effect(index));
+        let valid = match effect {
+            FadeIn { frames } | FadeOut { frames } => {
+                frames > 0 && limit.is_none_or(|length| u64::from(frames) <= length)
+            }
+            Blur { radius } => (1..=256).contains(&radius),
+            Pixelate { block } => (1..=1024).contains(&block),
+            Brightness { delta } => (-1.0..=1.).contains(&delta),
+            Contrast { factor } => (0.0..=4.).contains(&factor),
+            Saturation { factor } => (0.0..=3.).contains(&factor),
+            Gamma { value } => (0.1..=10.).contains(&value),
+            Vignette { strength } => (0.0..=1.).contains(&strength),
+            Grayscale | Lut { .. } => true,
+        };
+        if !valid {
+            return Err(locate(invalid(OP, "invalid picture effect controls")));
+        }
+        if let Some(rect) = rect {
+            still::checked_crop(OP, &rect, canvas.unwrap_or((u32::MAX, u32::MAX)))
+                .map_err(locate)?;
+        }
+    }
+    Ok(())
+}
 impl Effect<'_> {
     async fn filter(&self, total: u64, output: &Path, i: usize) -> Result<String, MediaError> {
         use Effect::*;
@@ -73,24 +106,24 @@ impl Effect<'_> {
                 format!("fade=t={direction}:s={start}:n={n}:color=black")
             }
             Grayscale => "hue=s=0".into(),
-            Blur { radius } if (1..=256).contains(&radius) => format!("gblur=sigma={radius}"),
-            Pixelate { block } if (1..=1024).contains(&block) => {
+            Blur { radius } => format!("gblur=sigma={radius}"),
+            Pixelate { block } => {
                 format!("pixelize=w={block}:h={block}")
             }
-            Brightness { delta } if (-1.0..=1.).contains(&delta) => {
+            Brightness { delta } => {
                 format!("eq=brightness={delta}")
             }
-            Contrast { factor } if (0.0..=4.).contains(&factor) => format!("eq=contrast={factor}"),
-            Saturation { factor } if (0.0..=3.).contains(&factor) => {
+            Contrast { factor } => format!("eq=contrast={factor}"),
+            Saturation { factor } => {
                 format!("eq=saturation={factor}")
             }
-            Gamma { value } if (0.1..=10.).contains(&value) => format!("eq=gamma={value}"),
-            Vignette { strength } if (0.0..=1.).contains(&strength) => {
+            Gamma { value } => format!("eq=gamma={value}"),
+            Vignette { strength } => {
                 format!("vignette=angle=PI/2*{strength}")
             }
             Lut { path } => {
                 use tokio::io::AsyncReadExt;
-                let io = |e| io_error(OP, LocalStage::Validation, e);
+                let io = |e| io_error(OP, Stage::Validation, e);
                 let file = tokio::fs::File::open(path).await.map_err(io)?;
                 if !file.metadata().await.map_err(io)?.is_file() {
                     return Err(invalid(OP, "expected a regular Cube file"));
@@ -109,7 +142,6 @@ impl Effect<'_> {
                     .map_err(io)?;
                 format!("lut3d=file={name}")
             }
-            _ => return Err(invalid(OP, &format!("invalid picture effect at index {i}"))),
         })
     }
 }
@@ -123,9 +155,10 @@ pub(super) async fn append(
 ) -> Result<(), MediaError> {
     g.push_str(&format!(";[{picture}]"));
     for (i, (rect, fx)) in effects.iter().enumerate() {
-        let filter = fx.filter(total, output, i).await?;
+        let locate = |e: MediaError| e.at_input(crate::error::InputLocation::Effect(i));
+        let filter = fx.filter(total, output, i).await.map_err(locate)?;
         if let Some(r) = rect {
-            still::checked_crop(OP, r, (canvas.width, canvas.height))?;
+            still::checked_crop(OP, r, (canvas.width, canvas.height)).map_err(locate)?;
             let Rect {
                 x,
                 y,

@@ -1,54 +1,6 @@
-use super::{ExecuteLocal, LocalRequest, diagnostic::*, tools};
+use super::{Execute, Request, diagnostic::*, tools};
 use crate::MediaError;
 use std::path::{Path, PathBuf};
-/// Where to resolve a matching pair of local tools.
-#[derive(Default, Debug, Clone)]
-#[non_exhaustive]
-pub enum ToolSource {
-    /// Search PATH at client creation.
-    #[default]
-    System,
-    /// Use exactly the supplied executable locations.
-    Explicit {
-        /// Encoder executable.
-        ffmpeg: PathBuf,
-        /// Probe executable.
-        ffprobe: PathBuf,
-    },
-}
-/// Startup options. Creating a client verifies the selected executables.
-#[derive(Debug, Clone, Default)]
-#[non_exhaustive]
-pub struct MediaProcessorOptions {
-    /// Source of the executable pair used by this client.
-    pub tools: ToolSource,
-}
-impl MediaProcessorOptions {
-    /// Selects an explicit FFmpeg and ffprobe pair.
-    pub fn with_tools(mut self, ffmpeg: impl Into<PathBuf>, ffprobe: impl Into<PathBuf>) -> Self {
-        self.tools = ToolSource::Explicit {
-            ffmpeg: ffmpeg.into(),
-            ffprobe: ffprobe.into(),
-        };
-        self
-    }
-    /// Resolves tool paths and checks required capabilities before returning the client.
-    pub async fn create(self) -> Result<MediaProcessor, MediaError> {
-        let (ffmpeg, ffprobe) = match self.tools {
-            ToolSource::System => (
-                resolve(Tool::Ffmpeg, None).await?,
-                resolve(Tool::Ffprobe, None).await?,
-            ),
-            ToolSource::Explicit { ffmpeg, ffprobe } => (
-                resolve(Tool::Ffmpeg, Some(ffmpeg)).await?,
-                resolve(Tool::Ffprobe, Some(ffprobe)).await?,
-            ),
-        };
-        let client = MediaProcessor::with_pair(ffmpeg, ffprobe);
-        tools::check(&client).await?;
-        Ok(client)
-    }
-}
 /// Audio and video processor with a verified, immutable FFmpeg and ffprobe pair.
 #[derive(Debug)]
 pub struct MediaProcessor {
@@ -56,15 +8,51 @@ pub struct MediaProcessor {
     pub(super) ffprobe: PathBuf,
 }
 impl MediaProcessor {
+    /// Resolves the executable pair from PATH and checks its capabilities.
+    pub async fn system() -> Result<Self, MediaError> {
+        Self::create(None, None).await
+    }
+
+    /// Verifies two explicit tools without falling back to PATH.
+    pub async fn with_tools(
+        ffmpeg: impl AsRef<Path>,
+        ffprobe: impl AsRef<Path>,
+    ) -> Result<Self, MediaError> {
+        Self::create(
+            Some(ffmpeg.as_ref().to_owned()),
+            Some(ffprobe.as_ref().to_owned()),
+        )
+        .await
+    }
+
+    /// Verifies the executable pair within an explicitly selected directory.
+    pub async fn from_directory(directory: impl AsRef<Path>) -> Result<Self, MediaError> {
+        let path = |tool: Tool| {
+            directory
+                .as_ref()
+                .join(format!("{}{}", tool.name(), std::env::consts::EXE_SUFFIX))
+        };
+        Self::with_tools(path(Tool::Ffmpeg), path(Tool::Ffprobe)).await
+    }
+
+    async fn create(ffmpeg: Option<PathBuf>, ffprobe: Option<PathBuf>) -> Result<Self, MediaError> {
+        let client = Self::with_pair(
+            resolve(Tool::Ffmpeg, ffmpeg).await?,
+            resolve(Tool::Ffprobe, ffprobe).await?,
+        );
+        tools::check(&client).await?;
+        Ok(client)
+    }
+
     pub(super) fn with_pair(ffmpeg: PathBuf, ffprobe: PathBuf) -> Self {
         Self { ffmpeg, ffprobe }
     }
     /// Executes the request once and returns its verified output or diagnostic.
-    pub async fn execute<R: LocalRequest>(&self, request: R) -> Result<R::Output, MediaError>
+    pub async fn execute<R: Request>(&self, request: R) -> Result<R::Output, MediaError>
     where
-        Self: ExecuteLocal<R>,
+        Self: Execute<R>,
     {
-        ExecuteLocal::execute(self, request).await
+        Execute::execute(self, request).await
     }
 }
 impl Tool {
@@ -86,13 +74,7 @@ pub(super) async fn resolve(tool: Tool, explicit: Option<PathBuf>) -> Result<Pat
     };
     tokio::task::spawn_blocking(move || find_tool(tool, candidates, system))
         .await
-        .map_err(|error| {
-            io_error(
-                "create",
-                LocalStage::Discovery,
-                std::io::Error::other(error),
-            )
-        })?
+        .map_err(|error| io_error("create", Stage::Discovery, std::io::Error::other(error)))?
 }
 
 /// Search PATH in order using the caller's execute permissions. Explicit paths remain authoritative.
@@ -112,10 +94,10 @@ fn find_tool(tool: Tool, candidates: Vec<PathBuf>, system: bool) -> Result<PathB
             {
                 continue;
             }
-            Err(e) => return Err(io_error("create", LocalStage::Discovery, e)),
+            Err(e) => return Err(io_error("create", Stage::Discovery, e)),
         }
     }
-    let mut d = LocalMediaDiagnostic::new(LocalStage::Discovery, LocalIssue::MissingTool);
+    let mut d = Diagnostic::new(Stage::Discovery, Issue::MissingTool);
     d.tool = Some(tool);
     Err(d.error(
         "create",

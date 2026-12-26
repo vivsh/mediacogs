@@ -2,7 +2,7 @@
 #[cfg(feature = "ffmpeg")]
 use super::MediaProcessor;
 use super::{
-    Blend, Fit, ImageInput, LocalStage, TextBox, layer_transform::Transform, still, still_codec,
+    Blend, Fit, ImageInput, Stage, Text, TextBox, layer_transform::Transform, still, still_codec,
 };
 use crate::MediaError;
 use image::RgbaImage;
@@ -74,17 +74,17 @@ impl Size {
     }
 
     /// Sets a size relative to the output width. For example, 12 means 12 percent.
-    pub fn percent_of_width(value: f32) -> Self {
+    pub fn width_percent(value: f32) -> Self {
         Self::WidthPercent(value)
     }
 
     /// Sets a size relative to the output height.
-    pub fn percent_of_height(value: f32) -> Self {
+    pub fn height_percent(value: f32) -> Self {
         Self::HeightPercent(value)
     }
 
     /// Sets a size relative to the shorter of the output's two sides.
-    pub fn percent_of_short_edge(value: f32) -> Self {
+    pub fn short_edge_percent(value: f32) -> Self {
         Self::ShortEdgePercent(value)
     }
 
@@ -183,20 +183,46 @@ impl Gradient {
         })
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Fill {
-    Solid([u8; 4]),
-    Gradient(Gradient),
+/// How a layer obtains its fitted dimensions.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Sizing {
+    /// Intrinsic size for sources and a full canvas for fills.
+    #[default]
+    Natural,
+    /// Scale an image or moving source to a width, preserving display aspect.
+    Width(Size),
+    /// Fit within explicit dimensions.
+    Fit(Fit),
+    /// Fit within the parent canvas.
+    Parent(super::Framing),
 }
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum Content<'a> {
+
+/// The source painted by a layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Content<'a> {
+    /// Encoded image.
     Image(ImageInput<'a>),
-    Text(TextBox<'a>, &'a str),
+    /// Text with its own sizing and layout.
+    Text(Text<'a>),
+    /// Solid RGBA fill.
+    Color([u8; 4]),
+    /// Procedural gradient fill.
+    Gradient(Gradient),
+    /// Caption track with layer-relative frame cues.
     #[cfg(feature = "ffmpeg")]
-    Subtitles(TextBox<'a>, &'a [super::Cue<'a>]),
-    Fill(Fill),
+    Subtitles {
+        /// Ordered cues.
+        cues: &'a [super::Cue<'a>],
+        /// Shared cue layout.
+        style: TextBox<'a>,
+    },
+    /// Moving footage on the output frame clock.
+    #[cfg(feature = "ffmpeg")]
     Video {
+        /// Local source.
         path: &'a Path,
+        /// First selected frame after normalizing the source cadence.
+        offset_frames: u32,
     },
 }
 
@@ -204,21 +230,21 @@ pub(super) enum Content<'a> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layer<'a> {
     pub(super) content: Content<'a>,
+    sizing: Sizing,
     pub(super) mask: Option<super::Mask<'a>>,
     #[cfg(feature = "ffmpeg")]
     pub(super) motion: Option<super::Motion<'a>>,
     anchor: Anchor,
     offset: (i32, i32),
     pub(super) opacity: f32,
-    pub(super) width: Option<Size>,
+    #[cfg(feature = "ffmpeg")]
     pub(super) range: Option<std::ops::Range<u32>>,
-    pub(super) offset_frames: u32,
     pub(super) radius: u32,
-    framing: Option<super::Framing>,
     pub(super) transform: Transform,
-    pub(super) fit: Option<Fit>,
     pub(super) blend: Blend,
+    #[cfg(feature = "ffmpeg")]
     pub(super) fade_in: u32,
+    #[cfg(feature = "ffmpeg")]
     pub(super) fade_out: u32,
 }
 
@@ -226,20 +252,20 @@ impl<'a> Layer<'a> {
     pub(super) fn new(content: Content<'a>) -> Self {
         Self {
             content,
+            sizing: Sizing::Natural,
             mask: None,
             #[cfg(feature = "ffmpeg")]
             motion: None,
             anchor: Anchor::TopLeft,
             offset: (0, 0),
             opacity: 1.0,
-            width: None,
+            #[cfg(feature = "ffmpeg")]
             range: None,
-            offset_frames: 0,
             radius: 0,
-            framing: None,
-            fit: None,
             blend: Blend::Normal,
+            #[cfg(feature = "ffmpeg")]
             fade_in: 0,
+            #[cfg(feature = "ffmpeg")]
             fade_out: 0,
             transform: Transform::default(),
         }
@@ -251,62 +277,141 @@ impl<'a> Layer<'a> {
     }
 
     /// Adds a silent moving picture to a video.
-    pub fn video(path: &'a Path) -> Self {
-        Self::new(Content::Video { path })
-    }
-    /// Selects the first video frame at output cadence.
-    pub fn with_source_offset(mut self, frames: u32) -> Self {
-        self.offset_frames = frames;
-        self
+    #[cfg(feature = "ffmpeg")]
+    pub fn video(path: &'a (impl AsRef<Path> + ?Sized), offset_frames: u32) -> Self {
+        Self::new(Content::Video {
+            path: path.as_ref(),
+            offset_frames,
+        })
     }
     /// Limits visibility to a half-open range of output frames.
+    #[cfg(feature = "ffmpeg")]
+    #[must_use]
     pub fn during(mut self, frames: std::ops::Range<u32>) -> Self {
         self.range = Some(frames);
         self
     }
     /// Fills the canvas or an explicit fit box with a solid RGBA color.
     pub fn color(color: [u8; 4]) -> Self {
-        Self::new(Content::Fill(Fill::Solid(color)))
+        Self::new(Content::Color(color))
     }
     /// Fills the canvas or an explicit fit box with a gradient.
     pub fn gradient(gradient: Gradient) -> Self {
-        Self::new(Content::Fill(Fill::Gradient(gradient)))
+        Self::new(Content::Gradient(gradient))
     }
     /// Rounds corners in pixels after sizing and before transforms.
-    pub fn with_radius(mut self, radius: u32) -> Self {
+    #[must_use]
+    pub fn radius(mut self, radius: u32) -> Self {
         self.radius = radius;
         self
     }
-    /// Fits into the parent canvas.
-    pub fn with_framing(mut self, framing: super::Framing) -> Self {
-        self.framing = Some(framing);
+    /// Selects the one sizing rule for this layer.
+    #[must_use]
+    pub fn sizing(mut self, value: Sizing) -> Self {
+        self.sizing = value;
         self
     }
-    pub(super) fn resolved_fit(&self, (w, h): (u32, u32)) -> Option<Fit> {
-        self.framing
-            .map(|f| Fit::new(crate::Canvas::exact(w, h), f))
-            .or_else(|| self.fit.clone())
+    /// Returns the selected sizing rule.
+    pub fn get_sizing(&self) -> Sizing {
+        self.sizing
     }
-    /// Fits an image or video inside an exact pixel box. Cannot be combined with width.
-    pub fn with_fit(mut self, fit: Fit) -> Self {
-        self.fit = Some(fit);
-        self
+    /// Borrows the source supplied for this layer.
+    pub fn content(&self) -> &Content<'a> {
+        &self.content
+    }
+    /// Returns the selected canvas anchor.
+    pub fn get_anchor(&self) -> Anchor {
+        self.anchor
+    }
+    /// Returns the offset from the anchor in signed output pixels.
+    pub fn get_offset(&self) -> (i32, i32) {
+        self.offset
+    }
+    /// Returns the requested opacity multiplier.
+    pub fn get_opacity(&self) -> f32 {
+        self.opacity
+    }
+    /// Returns the selected blend.
+    pub fn get_blend(&self) -> Blend {
+        self.blend
+    }
+    /// Returns the requested corner radius in pixels.
+    pub fn get_radius(&self) -> u32 {
+        self.radius
+    }
+    /// Borrows the requested alpha mask.
+    pub fn get_mask(&self) -> Option<&super::Mask<'a>> {
+        self.mask.as_ref()
+    }
+    /// Returns the requested clockwise rotation in degrees.
+    pub fn get_rotate_degrees(&self) -> f64 {
+        self.transform.rotation
+    }
+    /// Returns the requested horizontal and vertical shear in degrees.
+    pub fn get_shear_degrees(&self) -> (f64, f64) {
+        self.transform.shear
+    }
+    /// Returns whether horizontal flip is enabled.
+    pub fn is_flipped_horizontal(&self) -> bool {
+        self.transform.horizontal_flip
+    }
+    /// Returns whether vertical flip is enabled.
+    pub fn is_flipped_vertical(&self) -> bool {
+        self.transform.vertical_flip
+    }
+    /// Borrows the requested interval in final output frames.
+    #[cfg(feature = "ffmpeg")]
+    pub fn get_during(&self) -> Option<&std::ops::Range<u32>> {
+        self.range.as_ref()
+    }
+    /// Borrows the requested animation curves.
+    #[cfg(feature = "ffmpeg")]
+    pub fn get_motion(&self) -> Option<&super::Motion<'a>> {
+        self.motion.as_ref()
+    }
+    /// Returns the fade-in length in frames.
+    #[cfg(feature = "ffmpeg")]
+    pub fn get_fade_in(&self) -> u32 {
+        self.fade_in
+    }
+    /// Returns the fade-out length in frames.
+    #[cfg(feature = "ffmpeg")]
+    pub fn get_fade_out(&self) -> u32 {
+        self.fade_out
     }
 
+    pub(super) fn resolved_fit(&self, (w, h): (u32, u32)) -> Option<Fit> {
+        match self.sizing {
+            Sizing::Fit(fit) => Some(fit),
+            Sizing::Parent(framing) => Some(Fit::new(crate::Canvas::new(w, h), framing)),
+            _ => None,
+        }
+    }
+    pub(super) fn width(&self) -> Option<Size> {
+        match self.sizing {
+            Sizing::Width(width) => Some(width),
+            _ => None,
+        }
+    }
     /// Selects the blend for this layer.
-    pub fn with_blend(mut self, blend: Blend) -> Self {
+    #[must_use]
+    pub fn blend(mut self, blend: Blend) -> Self {
         self.blend = blend;
         self
     }
 
     /// Fades in over the first frames of the active layer. Zero disables the fade.
-    pub fn with_fade_in(mut self, frames: u32) -> Self {
+    #[cfg(feature = "ffmpeg")]
+    #[must_use]
+    pub fn fade_in(mut self, frames: u32) -> Self {
         self.fade_in = frames;
         self
     }
 
     /// Fades out over the last frames of the active layer. Zero disables the fade.
-    pub fn with_fade_out(mut self, frames: u32) -> Self {
+    #[cfg(feature = "ffmpeg")]
+    #[must_use]
+    pub fn fade_out(mut self, frames: u32) -> Self {
         self.fade_out = frames;
         self
     }
@@ -330,7 +435,7 @@ impl<'a> Layer<'a> {
     /// Static normal layers use framesync to follow the primary picture through EOF.
     #[cfg(feature = "ffmpeg")]
     pub(super) fn needs_clock(&self) -> bool {
-        matches!(self.content, Content::Subtitles(..))
+        matches!(self.content, Content::Subtitles { .. })
             || self.range.is_some()
             || self.motion.is_some()
             || matches!(self.mask, Some(super::Mask::Video { .. }))
@@ -354,66 +459,64 @@ impl<'a> Layer<'a> {
         {
             return Err("invalid chroma key radius or softness");
         }
-        if self.width.is_some() && (self.fit.is_some() || self.framing.is_some())
-            || self.fit.is_some() && self.framing.is_some()
-        {
-            return Err("layer width conflicts with fit or framing");
-        }
-        if !matches!(self.content, Content::Video { .. }) && self.offset_frames != 0 {
-            return Err("a source offset requires a video layer");
-        }
-        if let Content::Fill(Fill::Gradient(g)) = self.content
+        if let Content::Gradient(g) = self.content
             && g.angle.is_some_and(|a| !a.is_finite())
         {
             return Err("gradient angle must be finite");
         }
-        if matches!(self.content, Content::Text(..))
-            && (self.width.is_some() || self.fit.is_some() || self.framing.is_some())
-        {
+        if matches!(self.content, Content::Text(..)) && self.sizing != Sizing::Natural {
             return Err("use the text box to size text");
         }
-        if matches!(self.content, Content::Fill(_)) && self.width.is_some() {
+        if matches!(self.content, Content::Color(_) | Content::Gradient(_))
+            && matches!(self.sizing, Sizing::Width(_))
+        {
             return Err("a fill needs a two-dimensional fit box");
         }
         Ok(())
     }
     /// Shapes the supplied text inside this box.
-    pub fn text(layout: TextBox<'a>, text: &'a str) -> Self {
-        Self::new(Content::Text(layout, text))
+    pub fn text(text: &'a str, layout: TextBox<'a>) -> Self {
+        Self::new(Content::Text(Text::new(text, layout)))
     }
     /// Aligns the matching points of the transformed layer bounds and final output canvas.
-    pub fn at(mut self, anchor: Anchor) -> Self {
+    #[must_use]
+    pub fn anchor(mut self, anchor: Anchor) -> Self {
         self.anchor = anchor;
         self
     }
 
     /// Offsets from the anchor in pixels. Positive values move right and down.
     /// The output clips pixels beyond the canvas.
+    #[must_use]
     pub fn offset(mut self, x: i32, y: i32) -> Self {
         self.offset = (x, y);
         self
     }
 
     /// Multiplies the alpha of this layer by a value from zero to one.
-    pub fn with_opacity(mut self, opacity: f32) -> Self {
+    #[must_use]
+    pub fn opacity(mut self, opacity: f32) -> Self {
         self.opacity = opacity;
         self
     }
 
     /// Rotates the sized layer around its center, after flips and shear.
     /// Angles must be finite. Positive degrees turn clockwise.
+    #[must_use]
     pub fn rotate_degrees(mut self, degrees: f64) -> Self {
         self.transform.rotation = degrees;
         self
     }
 
     /// Mirrors the sized layer left to right before shear and rotation.
+    #[must_use]
     pub fn flip_horizontal(mut self) -> Self {
         self.transform.horizontal_flip = true;
         self
     }
 
     /// Mirrors the sized layer top to bottom before shear and rotation.
+    #[must_use]
     pub fn flip_vertical(mut self) -> Self {
         self.transform.vertical_flip = true;
         self
@@ -423,14 +526,9 @@ impl<'a> Layer<'a> {
     /// Positive horizontal shear shifts the lower edge to the right. Positive vertical shear
     /// moves the right edge down. Each angle must be strictly between -90 and 90
     /// degrees, and the combination must keep both axes distinct.
+    #[must_use]
     pub fn shear_degrees(mut self, horizontal: f64, vertical: f64) -> Self {
         self.transform.shear = (horizontal, vertical);
-        self
-    }
-
-    /// Sets the image or video width while preserving display aspect.
-    pub fn with_width(mut self, width: impl Into<Size>) -> Self {
-        self.width = Some(width.into());
         self
     }
 }
@@ -444,7 +542,7 @@ pub(super) struct PreparedLayer {
 /// Decodes or rasterizes one layer using shared rules for both processors.
 pub(super) async fn prepare(
     #[cfg(feature = "ffmpeg")] processor: Option<&MediaProcessor>,
-    layer: Layer<'_>,
+    layer: &Layer<'_>,
     canvas: (u32, u32),
     op: &'static str,
     index: usize,
@@ -455,7 +553,7 @@ pub(super) async fn prepare(
     let pixels = match layer.content {
         Content::Image(input) => {
             let width = layer
-                .width
+                .width()
                 .map(|width| {
                     width
                         .resolve(canvas, super::image::STILL_EDGE)
@@ -481,26 +579,19 @@ pub(super) async fn prepare(
             )
             .await?
         }
-        Content::Text(style, text) => {
-            super::text_layout::prepare(text, style, Some(canvas), op, index).await?
+        Content::Text(text) => {
+            super::text_layout::prepare(text.text(), text.style(), Some(canvas), op, index).await?
         }
-        Content::Fill(fill) => {
-            let (w, h) = match fit {
-                Some(f) => super::image::still_size(f.canvas, op)
-                    .map_err(|e| e.with_local_input_index(index))?,
-                None => canvas,
-            };
-            still_codec::blocking(op, LocalStage::Render, Some(index), move || {
-                still_codec::buffer_limit(w, h, 4)?;
-                Ok(match fill {
-                    Fill::Solid(c) => RgbaImage::from_pixel(w, h, image::Rgba(c)),
-                    Fill::Gradient(g) => g.render(w, h),
-                })
+        Content::Color(c) => {
+            fill(canvas, fit, op, index, move |w, h| {
+                RgbaImage::from_pixel(w, h, image::Rgba(c))
             })
             .await?
         }
+        Content::Gradient(g) => fill(canvas, fit, op, index, move |w, h| g.render(w, h)).await?,
         #[cfg(feature = "ffmpeg")]
-        Content::Subtitles(..) => return Err(invalid("subtitle tracks require video output")),
+        Content::Subtitles { .. } => return Err(invalid("subtitle tracks require video output")),
+        #[cfg(feature = "ffmpeg")]
         Content::Video { .. } => return Err(invalid("moving layers require a video output")),
     };
     let pixels = if let Some(mask) = layer.mask {
@@ -517,7 +608,7 @@ pub(super) async fn prepare(
     let pixels = if radius == 0 && transform.is_identity() && opacity == 1.0 {
         pixels
     } else {
-        still_codec::blocking(op, LocalStage::Render, Some(index), move || {
+        still_codec::blocking(op, Stage::Render, Some(index), move || {
             let mut pixels = pixels;
             if radius > 0 {
                 let r = radius as f32;
@@ -541,6 +632,27 @@ pub(super) async fn prepare(
     Ok(PreparedLayer { pixels, x, y })
 }
 
+/// Allocates one bounded raster for a procedural fill.
+async fn fill(
+    canvas: (u32, u32),
+    fit: Option<Fit>,
+    op: &'static str,
+    index: usize,
+    paint: impl FnOnce(u32, u32) -> RgbaImage + Send + 'static,
+) -> Result<RgbaImage, MediaError> {
+    let (w, h) = match fit {
+        Some(f) => {
+            super::image::still_size(f.canvas, op).map_err(|e| e.with_local_input_index(index))?
+        }
+        None => canvas,
+    };
+    still_codec::blocking(op, Stage::Render, Some(index), move || {
+        still_codec::buffer_limit(w, h, 4)?;
+        Ok(paint(w, h))
+    })
+    .await
+}
+
 /// Preserves display aspect for square-pixel output and uses the media processor's JPEG fallback.
 async fn prepare_image(
     #[cfg(feature = "ffmpeg")] processor: Option<&MediaProcessor>,
@@ -550,15 +662,15 @@ async fn prepare_image(
     op: &'static str,
     index: usize,
 ) -> Result<RgbaImage, MediaError> {
-    #[cfg(feature = "ffmpeg")]
-    let staged = match processor {
-        Some(processor) => super::lossless_jpeg::normalize(processor, input, index).await?,
-        None => None,
-    };
-    #[cfg(feature = "ffmpeg")]
-    let input = staged.as_ref().map_or(input, |(_, path)| path.into());
-    let (pixels, sar) = still_codec::decode(op, LocalStage::Validation, index, input, None).await?;
-    still_codec::blocking(op, LocalStage::Render, Some(index), move || {
+    let (pixels, sar) = still::decode_with_aspect(
+        #[cfg(feature = "ffmpeg")]
+        processor,
+        input,
+        index,
+        op,
+    )
+    .await?;
+    still_codec::blocking(op, Stage::Render, Some(index), move || {
         let display_width = (f64::from(pixels.width()) * sar).trunc().max(1.0);
         let w = width.map_or(display_width, f64::from);
         let h = (f64::from(pixels.height()) * w / display_width)

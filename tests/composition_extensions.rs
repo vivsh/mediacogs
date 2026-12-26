@@ -1,5 +1,8 @@
 #![cfg(feature = "ffmpeg")]
-use mediacogs::*;
+use mediacogs::{
+    audio::*, error::*, geometry::*, image::*, inspect::*, layer::*, subtitle::*, text::*,
+    video::*, *,
+};
 use std::{
     path::{Path, PathBuf},
     process::Command,
@@ -54,7 +57,7 @@ fn pixels(p: &Path) -> Vec<u8> {
 }
 async fn run(m: &MediaProcessor, req: RenderVideo<'_>) {
     if let Err(e) = m.execute(req).await {
-        panic!("{e:?} {:?}", e.local_media().and_then(|d| d.stderr()))
+        panic!("{e:?} {:?}", e.diagnostic().and_then(|d| d.stderr()))
     }
 }
 #[tokio::test]
@@ -63,7 +66,7 @@ async fn numbered_playback() {
     let d = tempfile::tempdir().unwrap();
     let src = fixture(d.path());
     let orig = pixels(&src);
-    let p = MediaProcessorOptions::default().create().await.unwrap();
+    let p = mediacogs::MediaProcessor::system().await.unwrap();
     for (i, (mode, want)) in [
         (Playback::Original, vec![2, 3, 4, 5]),
         (Playback::Reverse, vec![5, 4, 3, 2]),
@@ -95,11 +98,13 @@ async fn numbered_playback() {
         let out = d.path().join(format!("{i}.mp4"));
         run(
             &p,
-            RenderVideo::new(
-                [Clip::video(&src).with_trim(2..6).with_playback(mode)],
-                &out,
-            )
-            .with_fps(12),
+            mediacogs::Video::from_iter([mediacogs::video::Clip::Video(
+                mediacogs::video::VideoClip::new(&src)
+                    .trim(2..6)
+                    .playback(mode),
+            )])
+            .fps(12)
+            .mp4(&out),
         )
         .await;
         let values = pixels(&out);
@@ -116,7 +121,7 @@ async fn numbered_playback() {
             )
         }
         let audio = p
-            .execute(AudioDuration::new(&out).with_basis(DurationBasis::StreamOrContainer))
+            .execute(AudioDuration::new(&out).basis(DurationBasis::StreamOrContainer))
             .await
             .unwrap();
         assert!(
@@ -131,22 +136,23 @@ async fn numbered_playback() {
 async fn sound_mix() {
     let d = tempfile::tempdir().unwrap();
     let src = fixture(d.path());
-    let p = MediaProcessorOptions::default().create().await.unwrap();
+    let p = mediacogs::MediaProcessor::system().await.unwrap();
     let ms = Duration::from_millis;
     let a = AudioClip::new(&src)
-        .with_trim(ms(100)..ms(500))
-        .with_fade_in(ms(20))
-        .with_effect(AudioEffect::HighPass { hz: 50 });
+        .trim(ms(100)..ms(500))
+        .fade_in(ms(20))
+        .effect(AudioEffect::HighPass { hz: 50 });
     let b = AudioClip::new(&src)
-        .with_trim(ms(0)..ms(200))
-        .with_loop_for(ms(500))
-        .with_fade_out(ms(50));
-    let mix = AudioMix::new([a, b])
-        .with_transition_after(0, AudioTransition::crossfade(ms(100)))
-        .with_clip_at(ms(600), AudioClip::new(&src).with_max_duration(ms(200)))
-        .with_effect(AudioEffect::Limiter { peak_db: -1. });
+        .trim(ms(0)..ms(200))
+        .loop_for(ms(500))
+        .fade_out(ms(50));
+    let mix = AudioMix::new()
+        .append(a)
+        .join(AudioTransition::crossfade(ms(100)), b)
+        .place(ms(600), AudioClip::new(&src).limit(ms(200)))
+        .effect(AudioEffect::Limiter { peak_db: -1. });
     let wav = d.path().join("out.wav");
-    p.execute(RenderAudio::new(&mix, &wav)).await.unwrap();
+    p.execute((mix).wav(&wav)).await.unwrap();
     assert_eq!(
         p.execute(CountAudioSamples::new(&wav, 48000))
             .await
@@ -155,9 +161,10 @@ async fn sound_mix() {
     );
     run(
         &p,
-        RenderVideo::new([&src], &d.path().join("mixed.mp4"))
-            .with_audio(VideoAudio::Silent)
-            .with_audio_mix(&mix),
+        mediacogs::Video::from_iter([&src])
+            .clip_audio(ClipAudio::Muted)
+            .soundtrack(&mix)
+            .mp4(&d.path().join("mixed.mp4")),
     )
     .await;
 }
@@ -167,26 +174,27 @@ async fn sound_mix() {
 async fn animate_and_mask() {
     let d = tempfile::tempdir().unwrap();
     let src = fixture(d.path());
-    let m = MediaProcessorOptions::default().create().await.unwrap();
+    let m = mediacogs::MediaProcessor::system().await.unwrap();
     let moving = Layer::color([255, 0, 0, 255])
-        .with_fit(Fit::contain(16, 16))
+        .sizing(mediacogs::layer::Sizing::Fit(Fit::contain(16, 16)))
         .during(1..10)
-        .with_motion(
+        .motion(
             Motion::new()
-                .with_offset_keys(&[(0, (0, 0)), (4, (20, 20)), (8, (40, 40))])
-                .with_scale(1., 1.2)
-                .with_rotation(0., 60.)
-                .with_opacity(1., 0.8),
+                .offset_keys(&[(0, (0, 0)), (4, (20, 20)), (8, (40, 40))])
+                .scale(1., 1.2)
+                .rotation_degrees(0., 60.)
+                .opacity(1., 0.8),
         );
     let out = d.path().join("out.mp4");
     run(
         &m,
-        RenderVideo::new(
-            [Clip::video(&src).with_pan_zoom(Rect::new(0, 0, 64, 64), Rect::new(8, 8, 48, 48))],
-            &out,
-        )
-        .with_fps(12)
-        .with_layer(moving),
+        mediacogs::Video::from_iter([mediacogs::video::Clip::Video(
+            mediacogs::video::VideoClip::new(&src)
+                .pan_zoom(Rect::new(0, 0, 64, 64), Rect::new(8, 8, 48, 48)),
+        )])
+        .fps(12)
+        .layer(moving)
+        .mp4(&out),
     )
     .await;
     let rgb = tool(&[
@@ -209,13 +217,14 @@ async fn animate_and_mask() {
     let masked = d.path().join("masked.mp4");
     run(
         &m,
-        RenderVideo::new([&src], &masked).with_fps(12).with_layer(
-            Layer::color([255; 4]).with_mask(Mask::Video {
+        mediacogs::Video::from_iter([&src])
+            .fps(12)
+            .layer(Layer::color([255; 4]).mask(Mask::Video {
                 path: &src,
                 channel: MaskChannel::Luminance,
                 offset_frames: 0,
-            }),
-        ),
+            }))
+            .mp4(&masked),
     )
     .await;
     let gray = pixels(&masked);
@@ -226,7 +235,7 @@ async fn animate_and_mask() {
 async fn transitions_and_regions() {
     let d = tempfile::tempdir().unwrap();
     let src = fixture(d.path());
-    let m = MediaProcessorOptions::default().create().await.unwrap();
+    let m = mediacogs::MediaProcessor::system().await.unwrap();
     for (i, t) in [
         Transition::Slide {
             frames: 4,
@@ -251,10 +260,12 @@ async fn transitions_and_regions() {
         let out = d.path().join(format!("join{i}"));
         run(
             &m,
-            RenderVideo::new([&src, &src], &out)
-                .with_fps(12)
-                .with_transition_after(0, t)
-                .with_effect_in(Rect::new(0, 0, 32, 32), Effect::Brightness { delta: 0.5 }),
+            mediacogs::Video::new()
+                .append(&src)
+                .join(t, &src)
+                .fps(12)
+                .effect_in(Rect::new(0, 0, 32, 32), Effect::Brightness { delta: 0.5 })
+                .mp4(&out),
         )
         .await;
         let rgb = tool(&[
@@ -288,21 +299,27 @@ fn subtitle_interchange() {
 async fn subtitles_and_review() {
     let d = tempfile::tempdir().unwrap();
     let src = fixture(d.path());
-    let m = MediaProcessorOptions::default().create().await.unwrap();
+    let m = mediacogs::MediaProcessor::system().await.unwrap();
     let parts = d.path().join("frames");
-    let extract = || ExtractFrames::new(&src, &[0, 5, 11], &parts).with_fps(12);
+    let extract = || ExtractFrames::new(&src, &[0, 5, 11], &parts).fps(12);
     m.execute(extract()).await.unwrap();
     let first = parts.join("000000.png");
     let last = parts.join("000002.png");
-    assert!(m.execute(CompareFrames::new(&first, &last)).await.unwrap()[0] > 210.);
+    assert!(
+        m.execute(CompareFrames::new(&first, &last))
+            .await
+            .unwrap()
+            .red
+            > 210.
+    );
     assert_eq!(
         m.execute(extract())
             .await
             .unwrap_err()
-            .local_media()
+            .diagnostic()
             .unwrap()
             .issue,
-        LocalIssue::TargetExists
+        Issue::TargetExists
     );
     let failed = d.path().join("bad");
     assert!(
@@ -312,17 +329,18 @@ async fn subtitles_and_review() {
     );
     assert!(!failed.exists());
     let mut png = vec![];
-    m.execute(ContactSheet::new(&src, &mut png).with_canvas(Canvas::exact(160, 90)))
+    m.execute(ContactSheet::new(&src, &mut png).canvas(Canvas::new(160, 90)))
         .await
         .unwrap();
-    assert_eq!(image::load_from_memory(&png).unwrap().width(), 160);
+    assert_eq!(::image::load_from_memory(&png).unwrap().width(), 160);
     let out = d.path().join("burned.mp4");
     let cues = [Cue::new(1..4, "Hi"), Cue::new(6..10, "दिल्ली")];
     run(
         &m,
-        RenderVideo::new([&src], &out).with_fps(12).with_layer(
-            Layer::subtitles(TextBox::tight().with_font_size(18), &cues).at(Anchor::Center),
-        ),
+        mediacogs::Video::from_iter([&src])
+            .fps(12)
+            .layer(Layer::subtitles(&cues, TextBox::tight().font_size(18)).anchor(Anchor::Center))
+            .mp4(&out),
     )
     .await;
     let gray = tool(&[
@@ -390,10 +408,14 @@ async fn subtitles_and_review() {
 async fn delivery() {
     let d = tempfile::tempdir().unwrap();
     let src = fixture(d.path());
-    let p = MediaProcessorOptions::default().create().await.unwrap();
+    let p = mediacogs::MediaProcessor::system().await.unwrap();
     let mut png = vec![];
     ImageProcessor
-        .execute(RenderImage::blank(Canvas::exact(64, 64), &mut png))
+        .execute(
+            mediacogs::Image::blank(Canvas::new(64, 64))
+                .png()
+                .to_buffer(&mut png),
+        )
         .await
         .unwrap();
     let timed = [TimedCue {
@@ -403,7 +425,9 @@ async fn delivery() {
     let m = d.path().join("sub.mp4");
     run(
         &p,
-        RenderVideo::new([&src], &m).with_subtitle_track("eng", &timed),
+        mediacogs::Video::from_iter([&src])
+            .subtitle_track(mediacogs::subtitle::SubtitleTrack::new("eng", &timed))
+            .mp4(&m),
     )
     .await;
     assert_eq!(
@@ -411,35 +435,36 @@ async fn delivery() {
         3
     );
     for (i, profile) in [
-        VideoEncoding::PngSequence,
-        VideoEncoding::ProRes { alpha: true },
-        VideoEncoding::Vp9 {
+        None,
+        Some(VideoEncoding::ProRes { alpha: true }),
+        Some(VideoEncoding::Vp9 {
             crf: 18,
             alpha: true,
-        },
-        VideoEncoding::Gif,
-        VideoEncoding::H265 {
+        }),
+        Some(VideoEncoding::Gif),
+        Some(VideoEncoding::H265 {
             crf: 20,
             preset: Preset::Fast,
-        },
+        }),
     ]
     .into_iter()
     .enumerate()
     {
         let out = d.path().join(format!("export{i}"));
-        let layer = Layer::color([255, 0, 0, 255]).with_fit(Fit::contain(16, 16));
-        run(
-            &p,
-            RenderVideo::new([Clip::image(&png, 5)], &out)
-                .with_fps(10)
-                .with_audio(VideoAudio::Silent)
-                .with_layer(layer)
-                .with_encoding(profile),
-        )
-        .await;
+        let layer = Layer::color([255, 0, 0, 255])
+            .sizing(mediacogs::layer::Sizing::Fit(Fit::contain(16, 16)));
+        let movie = mediacogs::Video::new()
+            .append(mediacogs::video::Still::new(&png, 5))
+            .fps(10)
+            .layer(layer);
+        let request = match profile {
+            Some(encoding) => movie.file(&out, encoding),
+            None => movie.png_sequence(&out),
+        };
+        run(&p, request.silent()).await;
         if i == 0 {
             assert_eq!(out.read_dir().unwrap().count(), 5);
-            let image = image::open(out.join("000000.png")).unwrap().into_rgba8();
+            let image = ::image::open(out.join("000000.png")).unwrap().into_rgba8();
             assert_eq!(image[(0, 0)][3], 255);
             assert_eq!(image[(40, 40)][3], 0);
         } else if i == 1 || i == 2 {
@@ -470,18 +495,17 @@ async fn inspect_shared_mix_and_directory_recovery() {
     use mediacogs::testing::{Fixture, Media, MediaMock};
     let root = tempfile::tempdir().unwrap();
     let src = Path::new("unavailable");
-    let mix = AudioMix::default().with_clip_at(
-        Duration::from_millis(50),
-        AudioClip::new(src).with_gain_db(-8.),
-    );
+    let mix =
+        AudioMix::default().place(Duration::from_millis(50), AudioClip::new(src).gain_db(-8.));
     let mock = MediaMock::builder()
         .media(
-            Media::render_audio(Fixture::bytes(b"sound"))
-                .matching("shared gain", |r| r.mix.placements()[0].1.gain_db == -8.),
+            Media::render_audio(Fixture::bytes(b"sound")).matching("shared gain", |r| {
+                r.mix().placements()[0].1.get_gain_db() == -8.
+            }),
         )
         .media(
             Media::render_video(Fixture::bytes(b"movie")).matching("same offset", |r| {
-                r.audio_mix.unwrap().placements()[0].0
+                r.video().get_soundtrack().unwrap().placements()[0].0
                     == AudioTime::Duration(Duration::from_millis(50))
             }),
         )
@@ -493,12 +517,16 @@ async fn inspect_shared_mix_and_directory_recovery() {
         .extract_frames(vec![Fixture::bytes(b"a"), Fixture::bytes(b"b")])
         .build()
         .unwrap();
-    mock.execute(RenderAudio::new(&mix, &root.path().join("score")))
+    mock.execute((mix).wav(&root.path().join("score")))
         .await
         .unwrap();
-    mock.execute(RenderVideo::new([src], &root.path().join("out")).with_audio_mix(&mix))
-        .await
-        .unwrap();
+    mock.execute(
+        mediacogs::Video::from_iter([src])
+            .soundtrack(&mix)
+            .mp4(&root.path().join("out")),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         mock.execute(MeasureMotion::new(src, 30, 1)).await.unwrap(),
         [0.1]
@@ -537,7 +565,7 @@ async fn inspect_shared_mix_and_directory_recovery() {
 async fn audio_processing_and_indeterminate_loudness() {
     let d = tempfile::tempdir().unwrap();
     let src = fixture(d.path());
-    let p = MediaProcessorOptions::default().create().await.unwrap();
+    let p = mediacogs::MediaProcessor::system().await.unwrap();
     let ms = Duration::from_millis;
     let ir = d.path().join("impulse.wav");
     tool(&[
@@ -548,26 +576,26 @@ async fn audio_processing_and_indeterminate_loudness() {
         ir.to_str().unwrap(),
     ]);
     let source = AudioClip::new(&src)
-        .with_trim(ms(0)..ms(1000))
-        .with_effect(AudioEffect::Tempo { factor: 1.25 })
-        .with_effect(AudioEffect::Pitch { semitones: 3. })
-        .with_effect(AudioEffect::Echo {
+        .trim(ms(0)..ms(1000))
+        .effect(AudioEffect::Tempo { factor: 1.25 })
+        .effect(AudioEffect::Pitch { semitones: 3. })
+        .effect(AudioEffect::Echo {
             delay: ms(15),
             decay: 0.2,
         })
-        .with_effect(AudioEffect::LowPass { hz: 4000 })
-        .with_effect(AudioEffect::Equalizer {
+        .effect(AudioEffect::LowPass { hz: 4000 })
+        .effect(AudioEffect::Equalizer {
             hz: 900,
             q: 1.0,
             gain_db: 1.,
         })
-        .with_effect(AudioEffect::Compressor {
+        .effect(AudioEffect::Compressor {
             threshold_db: -15.,
             ratio: 2.,
             attack: ms(5),
             release: ms(30),
         })
-        .with_effect(AudioEffect::Reverb {
+        .effect(AudioEffect::Reverb {
             impulse: &ir,
             wet: 0.5,
         });
@@ -575,9 +603,9 @@ async fn audio_processing_and_indeterminate_loudness() {
         lufs: -18.,
         true_peak_db: -1.,
     };
-    let mix = AudioMix::new([source]).with_effect(norm);
+    let mix = AudioMix::from_iter([source]).effect(norm);
     let wav = d.path().join("eq.wav");
-    p.execute(RenderAudio::new(&mix, &wav)).await.unwrap();
+    p.execute((mix).wav(&wav)).await.unwrap();
     assert_eq!(
         p.execute(CountAudioSamples::new(&wav, 48000))
             .await
@@ -592,9 +620,7 @@ async fn audio_processing_and_indeterminate_loudness() {
         .unwrap();
     assert!((measured + 18.).abs() < 1., "{measured}");
     let mp3 = d.path().join("compressed.mp3");
-    p.execute(RenderAudio::new(&mix, &mp3).with_encoding(AudioEncoding::Mp3 { bitrate_kbps: 192 }))
-        .await
-        .unwrap();
+    p.execute((mix).mp3(&mp3, 192)).await.unwrap();
     assert_eq!(
         p.execute(ProbeMedia::new(&mp3))
             .await
@@ -619,10 +645,14 @@ async fn audio_processing_and_indeterminate_loudness() {
             .integrated_lufs,
         None
     );
-    let bad = AudioMix::new([AudioClip::new(&silence).with_effect(norm)]);
+    let bad = AudioMix::from_iter([AudioClip::new(&silence).effect(norm)]);
     let out = d.path().join("unmeasured.mp4");
     let err = p
-        .execute(RenderVideo::new([&src], &out).with_audio_mix(&bad))
+        .execute(
+            mediacogs::Video::from_iter([&src])
+                .soundtrack(&bad)
+                .mp4(&out),
+        )
         .await
         .unwrap_err();
     assert!(err.to_string().contains("loudness"), "{err:?}");
@@ -634,14 +664,14 @@ async fn audio_processing_and_indeterminate_loudness() {
 async fn animated_webp_requires_an_available_encoder() {
     let d = tempfile::tempdir().unwrap();
     let src = fixture(d.path());
-    let p = MediaProcessorOptions::default().create().await.unwrap();
+    let p = mediacogs::MediaProcessor::system().await.unwrap();
     let out = d.path().join("anim.webp");
     let result = p
         .execute(
-            RenderVideo::new([&src], &out)
-                .with_fps(10)
-                .with_audio(VideoAudio::Silent)
-                .with_encoding(VideoEncoding::AnimatedWebP),
+            mediacogs::Video::from_iter([&src])
+                .fps(10)
+                .clip_audio(ClipAudio::Muted)
+                .file(&out, VideoEncoding::AnimatedWebP),
         )
         .await;
     if String::from_utf8(tool(&["-encoders"]))
@@ -652,8 +682,8 @@ async fn animated_webp_requires_an_available_encoder() {
     } else {
         let err = result.unwrap_err();
         assert!(matches!(
-            err.local_media().unwrap().issue,
-            LocalIssue::IncompatibleBuild
+            err.diagnostic().unwrap().issue,
+            Issue::IncompatibleBuild
         ));
         assert!(err.to_string().contains("libwebp_anim"));
         assert!(!out.exists());
@@ -665,33 +695,34 @@ async fn animated_webp_requires_an_available_encoder() {
 async fn coverage_and_highlights_respect_local_clocks() {
     let dir = tempfile::tempdir().unwrap();
     let src = fixture(dir.path());
-    let p = MediaProcessorOptions::default().create().await.unwrap();
+    let p = mediacogs::MediaProcessor::system().await.unwrap();
     let dst = dir.path().join("movie.mp4");
     let mark = [Highlight {
         frames: 1..3,
         bytes: 0.."दिल्ली".len(),
         color: [255, 0, 0],
     }];
-    let track = [Cue::new(0..4, "दिल्ली").with_highlights(&mark)];
-    let title = Layer::subtitles(TextBox::tight().with_font_size(20), &track)
-        .at(Anchor::Center)
+    let track = [Cue::new(0..4, "दिल्ली").highlights(&mark)];
+    let title = Layer::subtitles(&track, TextBox::tight().font_size(20))
+        .anchor(Anchor::Center)
         .during(3..7);
     run(
         &p,
-        RenderVideo::new([&src], &dst)
-            .with_fps(12)
-            .with_layer(title)
-            .with_layer(
+        mediacogs::Video::from_iter([&src])
+            .fps(12)
+            .layer(title)
+            .layer(
                 Layer::color([255; 4])
-                    .with_fit(Fit::contain(16, 8))
-                    .with_mask(Mask::Video {
+                    .sizing(mediacogs::layer::Sizing::Fit(Fit::contain(16, 8)))
+                    .mask(Mask::Video {
                         path: &src,
                         channel: MaskChannel::Luminance,
                         offset_frames: 0,
                     })
                     .rotate_degrees(90.)
                     .during(8..12),
-            ),
+            )
+            .mp4(&dst),
     )
     .await;
     let rgb = tool(&[
@@ -723,22 +754,28 @@ async fn coverage_and_highlights_respect_local_clocks() {
         bytes: 0..1,
         color: [0; 3],
     }];
-    let bad = [Cue::new(0..4, "दिल्ली").with_highlights(&marks)];
+    let bad = [Cue::new(0..4, "दिल्ली").highlights(&marks)];
     let error = p
         .execute(
-            RenderVideo::new([&src], &failed).with_layer(Layer::subtitles(TextBox::tight(), &bad)),
+            mediacogs::Video::from_iter([&src])
+                .layer(Layer::subtitles(&bad, TextBox::tight()))
+                .mp4(&failed),
         )
         .await
         .unwrap_err();
     assert!(error.to_string().contains("cue 0"), "{error:?}");
     assert!(!failed.exists());
-    let bad_layer = Layer::video(&src).with_mask(Mask::Video {
+    let bad_layer = Layer::video(&src, 0).mask(Mask::Video {
         path: &src,
         channel: MaskChannel::Luminance,
         offset_frames: 1,
     });
     let error = p
-        .execute(RenderVideo::new([&src], &failed).with_layer(bad_layer))
+        .execute(
+            mediacogs::Video::from_iter([&src])
+                .layer(bad_layer)
+                .mp4(&failed),
+        )
         .await
         .unwrap_err();
     assert!(error.to_string().contains("mask ends"), "{error:?}");
@@ -750,14 +787,14 @@ async fn coverage_and_highlights_respect_local_clocks() {
 async fn seamless_audio_and_exact_endpoints() {
     let dir = tempfile::tempdir().unwrap();
     let src = fixture(dir.path());
-    let p = MediaProcessorOptions::default().create().await.unwrap();
+    let p = mediacogs::MediaProcessor::system().await.unwrap();
     let wav = dir.path().join("seamless.wav");
     let s = AudioTime::Samples;
     let track = AudioClip::new(&src)
-        .with_trim(s(100)..s(4900))
-        .with_seamless_loop(s(25123), s(1200));
-    let mix = AudioMix::default().with_clip_at(s(490), track);
-    p.execute(RenderAudio::new(&mix, &wav)).await.unwrap();
+        .trim(s(100)..s(4900))
+        .seamless_loop(s(25123), s(1200));
+    let mix = AudioMix::default().place(s(490), track);
+    p.execute((mix).wav(&wav)).await.unwrap();
     assert_eq!(
         p.execute(CountAudioSamples::new(&wav, 48000))
             .await
@@ -776,10 +813,10 @@ async fn seamless_audio_and_exact_endpoints() {
         assert!(x.abs_diff(*y) <= 1);
     }
     let failed = dir.path().join("failed.wav");
-    let bad = AudioMix::new([AudioClip::new(&src)
-        .with_trim(s(0)..s(60))
-        .with_seamless_loop(s(80), s(31))]);
-    assert!(p.execute(RenderAudio::new(&bad, &failed)).await.is_err());
+    let bad = AudioMix::from_iter([AudioClip::new(&src)
+        .trim(s(0)..s(60))
+        .seamless_loop(s(80), s(31))]);
+    assert!(p.execute((bad).wav(&failed)).await.is_err());
     assert!(!failed.exists());
 }
 
@@ -798,10 +835,8 @@ async fn mock_png_sequence_never_replaces_an_existing_directory() {
             .build()
             .unwrap()
     };
-    let request = || {
-        RenderVideo::new([Clip::image(b"unused".as_slice(), 1)], &target)
-            .with_encoding(VideoEncoding::PngSequence)
-    };
+    let movie = mediacogs::Video::new().append(mediacogs::video::Still::new(b"unused", 1));
+    let request = || movie.png_sequence(&target);
     let (a, b) = (script(), script());
     let (x, y) = tokio::join!(a.execute(request()), b.execute(request()));
     let (winner, loser, err) = match (x, y) {
@@ -811,7 +846,7 @@ async fn mock_png_sequence_never_replaces_an_existing_directory() {
     };
     winner.verify().unwrap();
     assert!(loser.verify().is_err());
-    assert_eq!(err.local_media().unwrap().issue, LocalIssue::TargetExists);
+    assert_eq!(err.diagnostic().unwrap().issue, Issue::TargetExists);
     assert_eq!(std::fs::read(target.join("000000.png")).unwrap(), b"one");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 }
@@ -820,46 +855,67 @@ async fn mock_png_sequence_never_replaces_an_existing_directory() {
 #[ignore = "uses FFmpeg"]
 async fn transparent_contain_and_webm_round_trip() {
     let d = tempfile::tempdir().unwrap();
-    let p = MediaProcessorOptions::default().create().await.unwrap();
+    let p = mediacogs::MediaProcessor::system().await.unwrap();
     let mut blank = vec![];
     ImageProcessor
-        .execute(RenderImage::blank(Canvas::exact(64, 32), &mut blank))
+        .execute(
+            mediacogs::Image::blank(Canvas::new(64, 32))
+                .png()
+                .to_buffer(&mut blank),
+        )
         .await
         .unwrap();
     let tone = fixture(d.path());
-    let mix = AudioMix::new([
-        AudioClip::new(&tone).with_trim(AudioTime::Samples(0)..AudioTime::Samples(12000))
+    let mix = AudioMix::from_iter([
+        AudioClip::new(&tone).trim(AudioTime::Samples(0)..AudioTime::Samples(12000))
     ]);
     let webm = d.path().join("card.webm");
     run(
         &p,
-        RenderVideo::new([Clip::image(&blank, 5)], &webm)
-            .with_fps(10)
-            .with_canvas(Canvas::exact(64, 64))
-            .with_layer(
-                Layer::color([255, 0, 0, 255])
-                    .with_fit(Fit::contain(16, 16))
-                    .at(Anchor::Center),
-            )
-            .with_audio_mix(&mix)
-            .with_encoding(VideoEncoding::Vp9 {
+        mediacogs::Video::from_iter([mediacogs::video::Clip::Still(mediacogs::video::Still::new(
+            &blank, 5,
+        ))])
+        .fps(10)
+        .canvas(Canvas::new(64, 64))
+        .layer(
+            Layer::color([255, 0, 0, 255])
+                .sizing(mediacogs::layer::Sizing::Fit(Fit::contain(16, 16)))
+                .anchor(Anchor::Center),
+        )
+        .soundtrack(&mix)
+        .file(
+            &webm,
+            VideoEncoding::Vp9 {
                 crf: 12,
                 alpha: true,
-            }),
+            },
+        ),
     )
     .await;
     let mut square = vec![];
     ImageProcessor
-        .execute(RenderImage::blank(Canvas::exact(64, 64), &mut square))
+        .execute(
+            mediacogs::Image::blank(Canvas::new(64, 64))
+                .png()
+                .to_buffer(&mut square),
+        )
         .await
         .unwrap();
     for (name, clip, layer) in [
-        ("clip", Clip::video(&webm), None),
-        ("layer", Clip::image(&square, 4), Some(Layer::video(&webm))),
+        (
+            "clip",
+            mediacogs::video::Clip::Video(mediacogs::video::VideoClip::new(&webm)),
+            None,
+        ),
+        (
+            "layer",
+            mediacogs::video::Clip::Still(mediacogs::video::Still::new(&square, 4)),
+            Some(Layer::video(&webm, 0)),
+        ),
         (
             "mask",
-            Clip::image(&square, 4),
-            Some(Layer::color([255; 4]).with_mask(Mask::Video {
+            mediacogs::video::Clip::Still(mediacogs::video::Still::new(&square, 4)),
+            Some(Layer::color([255; 4]).mask(Mask::Video {
                 path: &webm,
                 offset_frames: 0,
                 channel: MaskChannel::Alpha,
@@ -867,17 +923,14 @@ async fn transparent_contain_and_webm_round_trip() {
         ),
     ] {
         let out = d.path().join(name);
-        let mut req = RenderVideo::new([clip], &out)
-            .with_audio(VideoAudio::Silent)
-            .with_fps(10)
-            .with_encoding(VideoEncoding::PngSequence);
+        let mut req = mediacogs::Video::new().append(clip).fps(10);
         if let Some(l) = layer {
-            req = req.with_layer(l)
+            req = req.layer(l);
         } else {
-            req = req.with_canvas(Canvas::exact(96, 64))
+            req = req.canvas(Canvas::new(96, 64));
         }
-        run(&p, req).await;
-        let im = image::open(out.join("000000.png")).unwrap().into_rgba8();
+        run(&p, req.png_sequence(&out).silent()).await;
+        let im = ::image::open(out.join("000000.png")).unwrap().into_rgba8();
         let x = im.width() / 2;
         assert!(im[(x, 32)][3] > 240, "{name} center");
         for at in [(x, 3), (x, 19), (3, 32)] {
@@ -885,10 +938,8 @@ async fn transparent_contain_and_webm_round_trip() {
         }
     }
     let wav = d.path().join("again.wav");
-    let soundtrack = AudioMix::new([AudioClip::new(&webm)]);
-    p.execute(RenderAudio::new(&soundtrack, &wav))
-        .await
-        .unwrap();
+    let soundtrack = AudioMix::from_iter([AudioClip::new(&webm)]);
+    p.execute((soundtrack).wav(&wav)).await.unwrap();
     assert!(
         p.execute(CountAudioSamples::new(&wav, 48000))
             .await
@@ -917,7 +968,7 @@ async fn embedded_loop_impulses_follow_fractional_frame_clock() {
         "pcm_s16le",
         src.to_str().unwrap(),
     ]);
-    let p = MediaProcessorOptions::default().create().await.unwrap();
+    let p = mediacogs::MediaProcessor::system().await.unwrap();
     let frames = 600;
     for (name, mode, trim, cycle) in [
         ("repeat", Playback::Repeat { frames }, 0..1, 1),
@@ -935,12 +986,13 @@ async fn embedded_loop_impulses_follow_fractional_frame_clock() {
         let dst = d.path().join(format!("{name}.mov"));
         run(
             &p,
-            RenderVideo::new(
-                [Clip::video(&src).with_trim(trim).with_playback(mode)],
-                &dst,
-            )
-            .with_fps(59)
-            .with_encoding(VideoEncoding::ProRes { alpha: false }),
+            mediacogs::Video::from_iter([mediacogs::video::Clip::Video(
+                mediacogs::video::VideoClip::new(&src)
+                    .trim(trim)
+                    .playback(mode),
+            )])
+            .fps(59)
+            .file(&dst, VideoEncoding::ProRes { alpha: false }),
         )
         .await;
         let data = tool(&[
@@ -987,13 +1039,13 @@ async fn capped_fades_use_the_shorter_of_decoded_samples_and_limit() {
         "sine=r=44100:d=0.1",
         src.to_str().unwrap(),
     ]);
-    let p = MediaProcessorOptions::default().create().await.unwrap();
+    let p = mediacogs::MediaProcessor::system().await.unwrap();
     for (cap, expected) in [(811, 811), (5000, 4800)] {
         let dst = d.path().join(format!("{cap}.wav"));
-        let mix = AudioMix::new([AudioClip::new(&src)
-            .with_max_duration(AudioTime::Samples(cap))
-            .with_fade_out(AudioTime::Samples(350))]);
-        p.execute(RenderAudio::new(&mix, &dst)).await.unwrap();
+        let mix = AudioMix::from_iter([AudioClip::new(&src)
+            .limit(AudioTime::Samples(cap))
+            .fade_out(AudioTime::Samples(350))]);
+        p.execute((mix).wav(&dst)).await.unwrap();
         assert_eq!(
             p.execute(CountAudioSamples::new(&dst, 48000))
                 .await
@@ -1008,21 +1060,21 @@ async fn capped_fades_use_the_shorter_of_decoded_samples_and_limit() {
 async fn invisible_layers_reject_invalid_requests_before_publication() {
     let dir = tempfile::tempdir().unwrap();
     let src = fixture(dir.path());
-    let p = MediaProcessorOptions::default().create().await.unwrap();
+    let p = mediacogs::MediaProcessor::system().await.unwrap();
     let out = dir.path().join("must-not-exist.mp4");
     let single = [Cue::new(0..1, "ABC")];
     let bad = [Cue::new(0..4, "AB"), Cue::new(3..6, "CD")];
     let keys = [(2, (1, 1)), (2, (2, 2))];
     for layer in [
-        Layer::color([0; 4]).with_motion(Motion::new().with_scale(1., f64::NAN)),
-        Layer::color([0; 4]).with_motion(Motion::new().with_offset_keys(&keys)),
+        Layer::color([0; 4]).motion(Motion::new().scale(1., f64::NAN)),
+        Layer::color([0; 4]).motion(Motion::new().offset_keys(&keys)),
         Layer::color([0; 4])
-            .with_motion(Motion::new())
-            .with_blend(Blend::Screen),
-        Layer::subtitles(TextBox::tight(), &[]).with_opacity(0.),
-        Layer::subtitles(TextBox::tight(), &bad).with_opacity(0.),
-        Layer::subtitles(TextBox::tight().with_font_size(0), &single).with_opacity(0.),
-        Layer::color([0; 4]).with_mask(Mask::Video {
+            .motion(Motion::new())
+            .blend(Blend::Screen),
+        Layer::subtitles(&[], TextBox::tight()).opacity(0.),
+        Layer::subtitles(&bad, TextBox::tight()).opacity(0.),
+        Layer::subtitles(&single, TextBox::tight().font_size(0)).opacity(0.),
+        Layer::color([0; 4]).mask(Mask::Video {
             path: &src,
             channel: MaskChannel::Luminance,
             offset_frames: 1,
@@ -1030,15 +1082,16 @@ async fn invisible_layers_reject_invalid_requests_before_publication() {
     ] {
         let err = p
             .execute(
-                RenderVideo::new([&src], &out)
-                    .with_fps(12)
-                    .with_layer(layer),
+                mediacogs::Video::from_iter([&src])
+                    .fps(12)
+                    .layer(layer)
+                    .mp4(&out),
             )
             .await
             .unwrap_err();
-        let diagnostic = err.local_media().unwrap();
+        let diagnostic = err.diagnostic().unwrap();
         assert_eq!(diagnostic.input_index, Some(1), "{err:?}");
-        assert_eq!(diagnostic.issue, LocalIssue::InvalidRequest, "{err:?}");
+        assert_eq!(diagnostic.issue, Issue::InvalidRequest, "{err:?}");
         assert!(!out.exists());
     }
 }
@@ -1049,37 +1102,40 @@ async fn subtitle_motion_and_clipping_match_text_layers() {
     let dir = tempfile::tempdir().unwrap();
     let mut blank = vec![];
     ImageProcessor
-        .execute(RenderImage::blank(Canvas::exact(192, 96), &mut blank))
+        .execute(
+            mediacogs::Image::blank(Canvas::new(192, 96))
+                .png()
+                .to_buffer(&mut blank),
+        )
         .await
         .unwrap();
-    let p = MediaProcessorOptions::default().create().await.unwrap();
-    let style = TextBox::tight().with_font_size(20);
+    let p = mediacogs::MediaProcessor::system().await.unwrap();
+    let style = TextBox::tight().font_size(20);
     let cues = [Cue::new(0..4, "Hello")];
     fn animate(layer: Layer<'_>) -> Layer<'_> {
-        layer.at(Anchor::CenterLeft).offset(-70, 0).with_motion(
+        layer.anchor(Anchor::CenterLeft).offset(-70, 0).motion(
             Motion::new()
-                .with_offset((0, 0), (125, 0))
-                .with_rotation(0., 30.),
+                .offset((0, 0), (125, 0))
+                .rotation_degrees(0., 30.),
         )
     }
     let render = async |name: &str, layers: Vec<Layer<'_>>| {
         let out = dir.path().join(name);
-        let mut request = RenderVideo::new([Clip::image(&blank, 4)], &out)
-            .with_encoding(VideoEncoding::PngSequence);
+        let mut plan = mediacogs::Video::new().append(mediacogs::video::Still::new(&blank, 4));
         for layer in layers {
-            request = request.with_layer(layer);
+            plan = plan.layer(layer);
         }
-        run(&p, request).await;
+        run(&p, plan.png_sequence(&out)).await;
         (0..4)
             .map(|i| {
-                image::open(out.join(format!("{i:06}.png")))
+                ::image::open(out.join(format!("{i:06}.png")))
                     .unwrap()
                     .into_rgba8()
             })
             .collect::<Vec<_>>()
     };
-    let text = render("text", vec![animate(Layer::text(style, "Hello"))]).await;
-    let track = render("track", vec![animate(Layer::subtitles(style, &cues))]).await;
+    let text = render("text", vec![animate(Layer::text("Hello", style))]).await;
+    let track = render("track", vec![animate(Layer::subtitles(&cues, style))]).await;
     assert!(text[0].pixels().all(|p| p[3] == 0));
     assert!(text[3].pixels().any(|p| p[3] > 100));
     for i in 0..4 {
@@ -1089,8 +1145,8 @@ async fn subtitle_motion_and_clipping_match_text_layers() {
     let track = render(
         "different",
         vec![
-            Layer::subtitles(style, &cues)
-                .at(Anchor::BottomCenter)
+            Layer::subtitles(&cues, style)
+                .anchor(Anchor::BottomCenter)
                 .offset(0, 3),
         ],
     )
@@ -1099,8 +1155,8 @@ async fn subtitle_motion_and_clipping_match_text_layers() {
         "individual",
         cues.iter()
             .map(|c| {
-                Layer::text(style, c.text)
-                    .at(Anchor::BottomCenter)
+                Layer::text(c.text, style)
+                    .anchor(Anchor::BottomCenter)
                     .offset(0, 3)
                     .during(c.frames.clone())
             })
@@ -1110,4 +1166,166 @@ async fn subtitle_motion_and_clipping_match_text_layers() {
     for i in 0..4 {
         assert!(text[i] == track[i], "frame {i}");
     }
+}
+
+#[tokio::test]
+#[ignore = "uses FFmpeg"]
+async fn review_regression_rejects_invalid_jpeg_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = fixture(dir.path());
+    let media = mediacogs::MediaProcessor::system().await.unwrap();
+    let mut buffer = vec![42];
+    for quality in [0, 101] {
+        let err = media
+            .execute(ContactSheet::new(&src, &mut buffer).encoding(ImageEncoding::Jpeg { quality }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Validation);
+        assert_eq!(buffer, [42]);
+    }
+}
+
+#[tokio::test]
+#[ignore = "uses FFmpeg"]
+async fn review_regression_validates_shaped_invisible_cues() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = fixture(dir.path());
+    let media = mediacogs::MediaProcessor::system().await.unwrap();
+    let marks = [Highlight {
+        frames: 0..1,
+        bytes: 0.."क".len(),
+        color: [255, 0, 0],
+    }];
+    let cues = [Cue::new(0..2, "कि").highlights(&marks)];
+    for (name, opacity, fade) in [("visible", 1., 0), ("hidden", 0., 0), ("faded", 1., 2)] {
+        let mut layer = Layer::subtitles(&cues, TextBox::tight()).opacity(opacity);
+        if fade > 0 {
+            layer = layer.during(0..2).fade_in(fade).fade_out(fade);
+        }
+        let out = dir.path().join(name);
+        let err = media
+            .execute(mediacogs::Video::from_iter([&src]).layer(layer).mp4(&out))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Validation);
+        assert!(err.to_string().contains("cue 0"), "{err:?}");
+        assert_eq!(err.diagnostic().unwrap().input_index, Some(1));
+        assert!(!out.exists());
+    }
+}
+
+#[tokio::test]
+#[ignore = "uses FFmpeg"]
+async fn review_regression_validates_options_before_opening_media() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+    let out = dir.path().join("out");
+    let media = mediacogs::MediaProcessor::system().await.unwrap();
+    let err = media
+        .execute(MeasureMotion::new(&missing, 24, 0))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Validation);
+    let err = media
+        .execute(
+            mediacogs::Video::new()
+                .join(Transition::dissolve(3), &missing)
+                .mp4(&out),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Validation);
+    assert!(!out.exists());
+}
+
+#[tokio::test]
+#[ignore = "uses FFmpeg"]
+async fn review_regression_opening_crop_sets_canvas() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = fixture(dir.path());
+    let media = mediacogs::MediaProcessor::system().await.unwrap();
+    let image = dir.path().join("still.png");
+    media
+        .execute(ExtractLastFrame::new(&src, &image))
+        .await
+        .unwrap();
+    let crop = Rect::new(0, 0, 32, 32);
+    for (name, clip) in [
+        (
+            "still",
+            mediacogs::video::Clip::Still(
+                mediacogs::video::Still::new(&image, 2).pan_zoom(crop, crop),
+            ),
+        ),
+        (
+            "movie",
+            mediacogs::video::Clip::Video(
+                mediacogs::video::VideoClip::new(&src).pan_zoom(crop, crop),
+            ),
+        ),
+    ] {
+        let out = dir.path().join(name);
+        media
+            .execute(mediacogs::Video::from_iter([clip]).mp4(&out))
+            .await
+            .unwrap();
+        let info = media.execute(ProbeMedia::new(&out)).await.unwrap();
+        assert_eq!(info.picture().unwrap().canvas, Some(Canvas::new(32, 32)));
+    }
+}
+
+#[tokio::test]
+#[ignore = "uses FFmpeg"]
+async fn one_video_plan_has_independent_deliveries_and_silence() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = fixture(dir.path());
+    let missing = dir.path().join("unused.wav");
+    let media = MediaProcessor::system().await.unwrap();
+    let waveform = dir.path().join("sound.wav");
+    let mix = AudioMix::new().append(AudioClip::new(&source).limit(Duration::from_millis(300)));
+    media.execute(mix.wav(&waveform)).await.unwrap();
+    let movie = Video::new()
+        .append(VideoClip::new(&source))
+        .fps(20)
+        .limit(Duration::from_millis(475))
+        .clip_audio(ClipAudio::Replace(&waveform))
+        .soundtrack(&mix);
+    let voiced = dir.path().join("voiced.mp4");
+    let silent = dir.path().join("silent.webm");
+    let frames = dir.path().join("frames");
+    media.execute(movie.mp4(&voiced)).await.unwrap();
+    media.execute(movie.webm(&silent).silent()).await.unwrap();
+    media
+        .execute(movie.png_sequence(&frames).silent())
+        .await
+        .unwrap();
+    let sound = media.execute(ProbeMedia::new(&voiced)).await.unwrap();
+    let picture = media.execute(ProbeMedia::new(&silent)).await.unwrap();
+    assert!(sound.audio().is_some());
+    assert!(picture.audio().is_none());
+    assert_eq!(sound.picture().unwrap().frame_count, Some(9));
+    assert_eq!(
+        media
+            .execute(MeasurePictureTiming::new(&silent))
+            .await
+            .unwrap()
+            .duration,
+        Duration::from_millis(450)
+    );
+    assert_eq!(frames.read_dir().unwrap().count(), 9);
+
+    let replacement = movie.clip_audio(ClipAudio::Replace(&missing));
+    let dest = dir.path().join("no-replacement.mp4");
+    media
+        .execute(replacement.mp4(&dest).silent())
+        .await
+        .unwrap();
+    assert!(
+        media
+            .execute(ProbeMedia::new(&dest))
+            .await
+            .unwrap()
+            .audio()
+            .is_none()
+    );
 }

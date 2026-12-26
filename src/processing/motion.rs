@@ -35,54 +35,64 @@ impl<'a> Motion<'a> {
         Self::default()
     }
     /// Offset relative to the anchored position.
-    pub fn with_offset(mut self, a: (i32, i32), b: (i32, i32)) -> Self {
+    #[must_use]
+    pub fn offset(mut self, a: (i32, i32), b: (i32, i32)) -> Self {
         self.offset = Some(Curve::Endpoints(a, b));
         self
     }
     /// Signed offsets at layer-local frames.
-    pub fn with_offset_keys(mut self, k: &'a [(u32, (i32, i32))]) -> Self {
+    #[must_use]
+    pub fn offset_keys(mut self, k: &'a [(u32, (i32, i32))]) -> Self {
         self.offset = Some(Curve::Keys(k));
         self
     }
     /// Uniform scale about the layer center.
-    pub fn with_scale(mut self, a: f64, b: f64) -> Self {
+    #[must_use]
+    pub fn scale(mut self, a: f64, b: f64) -> Self {
         self.scale = Some(Curve::Endpoints(a, b));
         self
     }
     /// Uniform scale keyframes.
-    pub fn with_scale_keys(mut self, k: &'a [(u32, f64)]) -> Self {
+    #[must_use]
+    pub fn scale_keys(mut self, k: &'a [(u32, f64)]) -> Self {
         self.scale = Some(Curve::Keys(k));
         self
     }
     /// Additional clockwise degrees.
-    pub fn with_rotation(mut self, a: f64, b: f64) -> Self {
+    #[must_use]
+    pub fn rotation_degrees(mut self, a: f64, b: f64) -> Self {
         self.angle = Some(Curve::Endpoints(a, b));
         self
     }
     /// Clockwise rotation keyframes in degrees.
-    pub fn with_rotation_keys(mut self, k: &'a [(u32, f64)]) -> Self {
+    #[must_use]
+    pub fn rotation_degrees_keys(mut self, k: &'a [(u32, f64)]) -> Self {
         self.angle = Some(Curve::Keys(k));
         self
     }
     /// Multiply coverage by the interpolated opacity.
-    pub fn with_opacity(mut self, a: f64, b: f64) -> Self {
+    #[must_use]
+    pub fn opacity(mut self, a: f64, b: f64) -> Self {
         self.opacity = Some(Curve::Endpoints(a, b));
         self
     }
     /// Opacity factors between zero and one.
-    pub fn with_opacity_keys(mut self, k: &'a [(u32, f64)]) -> Self {
+    #[must_use]
+    pub fn opacity_keys(mut self, k: &'a [(u32, f64)]) -> Self {
         self.opacity = Some(Curve::Keys(k));
         self
     }
     /// Set the easing used on each interval.
-    pub fn with_easing(mut self, e: Easing) -> Self {
+    #[must_use]
+    pub fn easing(mut self, e: Easing) -> Self {
         self.easing = e;
         self
     }
 }
 impl<'a> Layer<'a> {
     /// Animate this layer over its visible video frames.
-    pub fn with_motion(mut self, motion: Motion<'a>) -> Self {
+    #[must_use]
+    pub fn motion(mut self, motion: Motion<'a>) -> Self {
         self.motion = Some(motion);
         self
     }

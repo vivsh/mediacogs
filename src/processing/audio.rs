@@ -1,5 +1,5 @@
 use super::{
-    ExecuteLocal, LocalRequest, MediaProcessor,
+    Execute, MediaProcessor, Request,
     client::private,
     diagnostic::*,
     image::invalid,
@@ -24,11 +24,20 @@ pub enum AudibleSpan {
 #[non_exhaustive]
 pub struct DetectAudibleSpan<'a> {
     /// Local input file.
-    pub input: &'a Path,
+    pub(super) input: &'a Path,
     /// Maximum accepted recording duration.
-    pub max_duration: Duration,
+    pub(super) max_duration: Duration,
 }
 impl<'a> DetectAudibleSpan<'a> {
+    /// Returns the requested input.
+    pub fn input(&self) -> &'a Path {
+        self.input
+    }
+    /// Returns the requested max duration.
+    pub fn max_duration(&self) -> Duration {
+        self.max_duration
+    }
+
     /// Constructs the required inputs for DetectAudibleSpan.
     pub fn new(input: &'a Path, max_duration: Duration) -> Self {
         Self {
@@ -38,10 +47,11 @@ impl<'a> DetectAudibleSpan<'a> {
     }
 }
 impl private::Sealed for DetectAudibleSpan<'_> {}
-impl LocalRequest for DetectAudibleSpan<'_> {
+impl Request for DetectAudibleSpan<'_> {
     type Output = AudibleSpan;
+    const OPERATION: &'static str = "detect_audible_span";
 }
-impl ExecuteLocal<DetectAudibleSpan<'_>> for MediaProcessor {
+impl Execute<DetectAudibleSpan<'_>> for MediaProcessor {
     async fn execute(&self, req: DetectAudibleSpan<'_>) -> Result<AudibleSpan, MediaError> {
         audible(self, req).await
     }
@@ -55,7 +65,7 @@ pub(super) fn gain(value: f32) -> bool {
 }
 /// Decode enough samples to distinguish an overlong audition from an ordinary silent recording.
 async fn audible(r: &impl Runner, req: DetectAudibleSpan<'_>) -> Result<AudibleSpan, MediaError> {
-    const OP: &str = "detect_audible_span";
+    const OP: &str = DetectAudibleSpan::OPERATION;
     let max_samples = req.max_duration.as_nanos() * 8000 / 1_000_000_000;
     if !(1..i64::MAX as u128).contains(&max_samples) {
         return Err(invalid(
@@ -67,7 +77,7 @@ async fn audible(r: &impl Runner, req: DetectAudibleSpan<'_>) -> Result<AudibleS
     tools::staged(
         OP,
         None,
-        LocalStage::Probe,
+        Stage::Probe,
         "Measurement completed",
         async |dir| {
             let pcm = dir.join("audition.pcm");
@@ -80,19 +90,17 @@ async fn audible(r: &impl Runner, req: DetectAudibleSpan<'_>) -> Result<AudibleS
                 ))
                 .args(["-f", "s16le"])
                 .arg(&pcm);
-            r.run(OP, LocalStage::Probe, Tool::Ffmpeg, cmd, 0).await?;
+            r.run(OP, Stage::Probe, Tool::Ffmpeg, cmd, 0).await?;
             let bytes = tokio::fs::metadata(&pcm)
                 .await
-                .map_err(|e| io_error(OP, LocalStage::Probe, e))?
+                .map_err(|e| io_error(OP, Stage::Probe, e))?
                 .len();
             if bytes > max_samples * 2 {
                 return Ok(AudibleSpan::BeyondLimit);
             }
             if bytes == 0 || bytes % 2 != 0 {
-                return Err(
-                    LocalMediaDiagnostic::new(LocalStage::Probe, LocalIssue::InvalidMedia)
-                        .error(OP, "decoder returned incomplete PCM samples"),
-                );
+                return Err(Diagnostic::new(Stage::Probe, Issue::InvalidMedia)
+                    .error(OP, "decoder returned incomplete PCM samples"));
             }
             let windows = bytes / 320;
             let mut peak = 0;
@@ -126,7 +134,7 @@ async fn scan_windows(
     mut visit: impl FnMut(u64, i64) + Send,
 ) -> Result<(), MediaError> {
     use tokio::io::AsyncReadExt;
-    let io = |e| io_error("detect_audible_span", LocalStage::Probe, e);
+    let io = |e| io_error(DetectAudibleSpan::OPERATION, Stage::Probe, e);
     let mut reader = tokio::io::BufReader::new(tokio::fs::File::open(path).await.map_err(io)?);
     let mut window = [0u8; 320];
     for index in 0..count {

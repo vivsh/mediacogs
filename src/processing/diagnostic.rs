@@ -1,4 +1,4 @@
-use crate::{ErrorBody, ErrorKind, MediaError};
+use crate::{DiagnosticExcerpt, ErrorKind, MediaError};
 use std::io;
 
 /// Executable responsible for local diagnostic evidence.
@@ -13,7 +13,7 @@ pub enum Tool {
 /// Boundary at which a local operation failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum LocalStage {
+pub enum Stage {
     /// Executable discovery and capability checks.
     Discovery,
     /// Request and input checks.
@@ -33,7 +33,7 @@ pub enum LocalStage {
 /// Machine-readable explanation independent of a tool's translated stderr.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum LocalIssue {
+pub enum Issue {
     /// Required executable is absent.
     MissingTool,
     /// The executable lacks a required capability.
@@ -77,65 +77,100 @@ pub enum LocalIssue {
     },
 }
 
+/// Identifies the logical caller input, independently of tool argument numbering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InputLocation {
+    /// Still composition base.
+    Base,
+    /// Primary picture by position.
+    Clip(usize),
+    /// Layer by paint order.
+    Layer(usize),
+    /// Mask for a paint layer.
+    Mask(usize),
+    /// Caption cue in a layer.
+    Cue {
+        /// Layer index.
+        layer: usize,
+        /// Cue index.
+        cue: usize,
+    },
+    /// Selectable subtitle track.
+    SubtitleTrack(usize),
+    /// Primary replacement soundtrack.
+    ReplacementAudio,
+    /// Sequential audio source.
+    AudioClip(usize),
+    /// Positioned audio source.
+    Placement(usize),
+    /// Effect in insertion order.
+    Effect(usize),
+    /// Other caller input with an ordinal.
+    Input(usize),
+}
+
 /// Structured evidence. Stderr is bounded and available only by explicit access.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
-pub struct LocalMediaDiagnostic {
+pub struct Diagnostic {
     /// Boundary that detected the issue.
-    pub stage: LocalStage,
+    pub stage: Stage,
     /// Stable reason for the failure.
-    pub issue: LocalIssue,
+    pub issue: Issue,
     /// Executable involved, when applicable.
     pub tool: Option<Tool>,
     /// Index of the offending input if known.
     pub input_index: Option<usize>,
+    /// Caller-relative location when it is known.
+    pub location: Option<InputLocation>,
     /// Native exit code when the child exited normally.
     pub exit_code: Option<i32>,
     /// Terminating Unix signal when available.
     pub signal: Option<i32>,
-    pub(super) stderr: Option<ErrorBody>,
+    pub(super) stderr: Option<DiagnosticExcerpt>,
 }
-impl LocalMediaDiagnostic {
+impl Diagnostic {
     /// Constructs evidence for an adapter or typed mock.
-    pub fn new(stage: LocalStage, issue: LocalIssue) -> Self {
+    pub fn new(stage: Stage, issue: Issue) -> Self {
         Self {
             stage,
             issue,
             tool: None,
             input_index: None,
+            location: None,
             exit_code: None,
             signal: None,
             stderr: None,
         }
     }
     /// Explicit access to sanitized stderr, which may still describe private media.
-    pub fn stderr(&self) -> Option<&ErrorBody> {
+    pub fn stderr(&self) -> Option<&DiagnosticExcerpt> {
         self.stderr.as_ref()
     }
 
     /// Classify this local issue and attach it to a provider-independent media error.
     pub(crate) fn error(self, op: &'static str, msg: impl Into<String>) -> MediaError {
         let kind = match self.issue {
-            LocalIssue::InvalidRequest
-            | LocalIssue::TargetExists
-            | LocalIssue::AudioOverrun { .. } => ErrorKind::Validation,
-            LocalIssue::MissingTool | LocalIssue::IncompatibleBuild => {
-                ErrorKind::UnsupportedCapability
+            Issue::InvalidRequest | Issue::TargetExists | Issue::AudioOverrun { .. } => {
+                ErrorKind::Validation
             }
-            LocalIssue::MalformedProbe => ErrorKind::Deserialize,
-            LocalIssue::OutputLimit => ErrorKind::OutputLimitReached,
-            LocalIssue::Io(..) => ErrorKind::Other,
-            _ => ErrorKind::InvalidResponse,
+            Issue::MissingTool | Issue::IncompatibleBuild => ErrorKind::UnsupportedCapability,
+            Issue::MalformedProbe => ErrorKind::Deserialize,
+            Issue::OutputLimit => ErrorKind::OutputLimitReached,
+            Issue::Io(..) => ErrorKind::Io,
+            Issue::ProcessFailure => ErrorKind::ToolFailure,
+            _ => ErrorKind::InvalidMedia,
         };
-        MediaError::new(kind, msg).with_local_media(op, self)
+        MediaError::new(kind, msg).with_diagnostic(op, self)
     }
 }
 
-pub(crate) fn io_error(op: &'static str, stage: LocalStage, e: io::Error) -> MediaError {
-    let issue = if stage == LocalStage::Commit && e.kind() == io::ErrorKind::AlreadyExists {
-        LocalIssue::TargetExists
+pub(crate) fn io_error(op: &'static str, stage: Stage, e: io::Error) -> MediaError {
+    let issue = if stage == Stage::Commit && e.kind() == io::ErrorKind::AlreadyExists {
+        Issue::TargetExists
     } else {
-        LocalIssue::Io(e.kind(), e.raw_os_error())
+        Issue::Io(e.kind(), e.raw_os_error())
     };
-    LocalMediaDiagnostic::new(stage, issue).error(op, format!("{stage:?} I/O failed: {e}"))
+    Diagnostic::new(stage, issue).error(op, format!("{stage:?} I/O failed: {e}"))
 }

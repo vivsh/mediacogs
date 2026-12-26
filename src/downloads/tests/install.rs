@@ -57,7 +57,7 @@ async fn damaged_install_does_not_fetch_or_overwrite() {
     std::fs::write(path.join("ffmpeg"), b"tampered").unwrap();
     let error = install(Package::Ffmpeg, root.path()).await.unwrap_err();
     assert_eq!(error.operation(), Some("install_package"));
-    assert_eq!(error.kind(), ErrorKind::InvalidResponse);
+    assert_eq!(error.kind(), ErrorKind::InvalidPackage);
     assert!(error.to_string().contains("ffmpeg"));
     assert_eq!(std::fs::read(path.join("ffmpeg")).unwrap(), b"tampered");
 }
@@ -74,7 +74,7 @@ async fn bad_digest_prevents_publication() {
     })
     .await
     .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidResponse);
+    assert_eq!(error.kind(), ErrorKind::InvalidPackage);
     assert_eq!(root.path().read_dir().unwrap().count(), 0);
 }
 
@@ -145,7 +145,7 @@ fn archive_rejects_links() {
         members,
     )
     .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidResponse);
+    assert_eq!(error.kind(), ErrorKind::InvalidPackage);
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
 }
 
@@ -229,5 +229,5 @@ async fn installed_executables_require_regular_files_and_execute_permission() {
         .await
         .unwrap_err();
     assert!(err.message().contains("ffprobe"));
-    assert_eq!(err.kind(), ErrorKind::InvalidResponse);
+    assert_eq!(err.kind(), ErrorKind::InvalidPackage);
 }

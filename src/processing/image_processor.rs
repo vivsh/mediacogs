@@ -1,7 +1,7 @@
 //! Native still-image processor and its borrowed sources and destinations.
 use super::{
-    ExecuteLocal, LocalRequest, MediaInfo, MediaProfile, ProbeMedia, RenderImage, ValidateMedia,
-    image::invalid, still, still_codec,
+    Execute, MediaInfo, MediaProfile, ProbeMedia, Request, ValidateMedia, image::invalid,
+    still_codec,
 };
 use crate::MediaError;
 use std::{
@@ -28,6 +28,11 @@ impl fmt::Debug for ImageInput<'_> {
 impl<'a> From<&'a Path> for ImageInput<'a> {
     fn from(p: &'a Path) -> Self {
         Self::File(p)
+    }
+}
+impl<'a> From<&'a str> for ImageInput<'a> {
+    fn from(path: &'a str) -> Self {
+        Self::File(Path::new(path))
     }
 }
 impl<'a> From<&'a PathBuf> for ImageInput<'a> {
@@ -107,35 +112,22 @@ impl ImageProcessor {
         Self
     }
     /// Runs a typed still operation and returns its verified output or structured diagnostic.
-    pub async fn execute<R: LocalRequest>(&self, request: R) -> Result<R::Output, MediaError>
+    pub async fn execute<R: Request>(&self, request: R) -> Result<R::Output, MediaError>
     where
-        Self: ExecuteLocal<R>,
+        Self: Execute<R>,
     {
-        ExecuteLocal::execute(self, request).await
+        Execute::execute(self, request).await
     }
 }
-impl ExecuteLocal<RenderImage<'_>> for ImageProcessor {
-    async fn execute(&self, request: RenderImage<'_>) -> Result<(), MediaError> {
-        still::render(
-            #[cfg(feature = "ffmpeg")]
-            None,
-            request,
-        )
-        .await
-    }
-}
-impl ExecuteLocal<ProbeMedia<'_>> for ImageProcessor {
+impl Execute<ProbeMedia<'_>> for ImageProcessor {
     async fn execute(&self, request: ProbeMedia<'_>) -> Result<MediaInfo, MediaError> {
         still_codec::probe(request.input).await?.ok_or_else(|| {
-            super::LocalMediaDiagnostic::new(
-                super::LocalStage::Probe,
-                super::LocalIssue::InvalidMedia,
-            )
-            .error("probe_media", "expected PNG, JPEG, or WebP content")
+            super::Diagnostic::new(super::Stage::Probe, super::Issue::InvalidMedia)
+                .error("probe_media", "expected PNG, JPEG, or WebP content")
         })
     }
 }
-impl ExecuteLocal<ValidateMedia<'_>> for ImageProcessor {
+impl Execute<ValidateMedia<'_>> for ImageProcessor {
     async fn execute(&self, request: ValidateMedia<'_>) -> Result<(), MediaError> {
         if !matches!(request.expected, MediaProfile::Image | MediaProfile::Png) {
             return Err(invalid(

@@ -1,6 +1,6 @@
 //! Frame-based transitions and effects on normalized picture clips.
 use super::{
-    Clip, ClipTiming, Layer, LocalStage, MediaInfo, RenderVideo, Tool,
+    Clip, ClipTiming, Layer, MediaInfo, RenderVideo, Stage, Tool,
     image::invalid,
     probe,
     tools::{self, Runner},
@@ -62,7 +62,7 @@ pub enum Transition {
 }
 
 impl Transition {
-    fn frames(self) -> u32 {
+    pub(super) fn frames(self) -> u32 {
         match self {
             Self::FadeThrough { frames, .. }
             | Self::Dissolve { frames }
@@ -131,17 +131,18 @@ pub(super) struct Timeline {
 
 /// Straight cuts and static branding without sound need no frame-counting pass.
 fn needs_clock(req: &RenderVideo<'_>, infos: &[Option<MediaInfo>]) -> bool {
-    req.encoding != super::VideoEncoding::default()
-        || req.clips.iter().any(Clip::edited)
-        || !req.subtitles.is_empty()
-        || req.audio_mix.is_some()
-        || video_audio::has_base(req.audio, infos)
-        || req.timing == ClipTiming::Duration
-        || req.max_seconds.is_some()
-        || !req.transitions.is_empty()
-        || !req.effects.is_empty()
+    let plan = req.video;
+    req.output.encoding() != Some(super::VideoEncoding::default())
+        || plan.sequence.iter().any(|(_, clip)| clip.edited())
+        || !plan.subtitles.is_empty()
+        || req.soundtrack().is_some()
+        || video_audio::has_base(req.primary_audio(), infos)
+        || plan.timing == ClipTiming::Duration
+        || plan.limit.is_some()
+        || plan.has_transitions()
+        || !plan.effects.is_empty()
         || infos.iter().any(Option::is_none)
-        || req.layers.iter().any(Layer::needs_clock)
+        || plan.layers.iter().any(Layer::needs_clock)
 }
 
 impl Timeline {
@@ -151,25 +152,31 @@ impl Timeline {
         runner: &impl Runner,
         op: &'static str,
         req: &RenderVideo<'_>,
+        limit: Option<u64>,
     ) -> Result<(Option<Self>, Vec<Option<MediaInfo>>), MediaError> {
-        let (paths, fps, transitions, effects, cap) = (
-            &req.clips,
-            req.fps,
-            &req.transitions,
-            &req.effects,
-            req.max_seconds,
-        );
-        let limit = cap.map(|seconds| u64::from(fps) * u64::from(seconds));
-        let count_limit = limit.filter(|_| transitions.is_empty());
+        let plan = req.video;
+        let paths = &plan.sequence;
+        let fps = plan.fps;
+        let count_limit = limit.filter(|_| !plan.has_transitions());
+        let overlaps: Vec<_> = paths
+            .iter()
+            .skip(1)
+            .map(|(transition, _)| transition.map_or(0, |t| u64::from(t.frames())))
+            .collect();
         let probe_clip = async |i: usize| {
-            let Clip::Video { path, .. } = &paths[i] else {
+            let Clip::Video(super::VideoClip { path, .. }) = &paths[i].1 else {
                 return Ok(None);
             };
-            let info = probe::clip_info(runner, path, op, !req.layers.is_empty())
+            let info = probe::clip_info(runner, path, op, !plan.layers.is_empty())
                 .await
-                .map_err(|e| e.with_local_input_index(i))?;
+                .map_err(|e| {
+                    e.with_local_input_index(i)
+                        .at_input(crate::error::InputLocation::Clip(i))
+                })?;
             if info.picture().is_none() {
-                return Err(invalid(op, "clip is missing a picture").with_local_input_index(i));
+                return Err(invalid(op, "clip is missing a picture")
+                    .with_local_input_index(i)
+                    .at_input(crate::error::InputLocation::Clip(i)));
             }
             Ok(Some(info))
         };
@@ -183,41 +190,29 @@ impl Timeline {
             }
         }
         let cadence = format!("setpts=PTS-STARTPTS,fps={fps}");
-        let mut overlaps = vec![0; paths.len().saturating_sub(1)];
-        for &(after, t) in transitions {
-            let frames = t.frames();
-            let overlap = overlaps
-                .get_mut(after)
-                .ok_or_else(|| invalid(op, "transition needs a clip on each side"))?;
-            if frames == 0 || *overlap != 0 {
-                return Err(invalid(
-                    op,
-                    "transition lengths must be positive and boundaries unique",
-                ));
-            }
-            *overlap = u64::from(frames);
-        }
         let mut lengths = Vec::with_capacity(paths.len());
         let mut sources = Vec::new();
         let mut total = 0u64;
-        for (i, path) in paths.iter().enumerate() {
+        for (i, (_, path)) in paths.iter().enumerate() {
             if count_limit.is_some() {
                 infos.push(probe_clip(i).await?);
             }
             let mut source = None;
             let frames = match path {
-                Clip::Video {
+                Clip::Video(super::VideoClip {
                     path: input,
                     trim,
                     playback,
                     crops,
-                } if path.edited() => {
+                }) if path.edited() => {
                     let raster = infos[i]
                         .as_ref()
                         .and_then(|v| v.picture())
                         .and_then(|p| p.canvas)
                         .ok_or_else(|| {
-                            invalid(op, "missing source geometry").with_local_input_index(i)
+                            invalid(op, "missing source geometry")
+                                .with_local_input_index(i)
+                                .at_input(crate::error::InputLocation::Clip(i))
                         })?;
                     let n = count_filtered(
                         runner,
@@ -227,13 +222,17 @@ impl Timeline {
                         trim.as_ref().map(|t| u64::from(t.end)),
                     )
                     .await
-                    .map_err(|e| e.with_local_input_index(i))?;
+                    .map_err(|e| {
+                        e.with_local_input_index(i)
+                            .at_input(crate::error::InputLocation::Clip(i))
+                    })?;
                     let window = trim
                         .as_ref()
                         .map_or(0..n, |t| u64::from(t.start)..u64::from(t.end));
                     if window.end > n {
                         return Err(invalid(op, "requested trim exceeds decoded source")
-                            .with_local_input_index(i));
+                            .with_local_input_index(i)
+                            .at_input(crate::error::InputLocation::Clip(i)));
                     }
                     let length = playback
                         .length(
@@ -241,11 +240,17 @@ impl Timeline {
                             u64::from(raster.width) * u64::from(raster.height),
                             fps,
                         )
-                        .map_err(|e| e.with_local_input_index(i))?;
+                        .map_err(|e| {
+                            e.with_local_input_index(i)
+                                .at_input(crate::error::InputLocation::Clip(i))
+                        })?;
                     let geometry = if crops.is_some() {
                         super::video_composition::display_size(runner, input, op)
                             .await
-                            .map_err(|e| e.with_local_input_index(i))?
+                            .map_err(|e| {
+                                e.with_local_input_index(i)
+                                    .at_input(crate::error::InputLocation::Clip(i))
+                            })?
                     } else {
                         (raster.width, raster.height)
                     };
@@ -253,24 +258,31 @@ impl Timeline {
                     length
                 }
 
-                Clip::Image { frames, .. } => u64::from(*frames),
-                Clip::Video { .. } if req.timing == ClipTiming::Duration => u64::from(
+                Clip::Still(super::Still { frames, .. }) => u64::from(*frames),
+                Clip::Video(_) if plan.timing == ClipTiming::Duration => u64::from(
                     infos[i]
                         .as_ref()
                         .ok_or_else(|| invalid(op, "missing video metadata"))?
                         .duration_frames(fps)
-                        .map_err(|e| e.with_local_input_index(i))?,
+                        .map_err(|e| {
+                            e.with_local_input_index(i)
+                                .at_input(crate::error::InputLocation::Clip(i))
+                        })?,
                 ),
-                Clip::Video { path, .. } => {
+                Clip::Video(super::VideoClip { path, .. }) => {
                     count_filtered(runner, op, path, &cadence, count_limit.map(|n| n - total))
                         .await
-                        .map_err(|e| e.with_local_input_index(i))?
+                        .map_err(|e| {
+                            e.with_local_input_index(i)
+                                .at_input(crate::error::InputLocation::Clip(i))
+                        })?
                 }
             };
             let (head, tail) = adjacent(&overlaps, i);
             if frames < head + tail {
                 return Err(invalid(op, "transitions exceed the available clip frames")
-                    .with_local_input_index(i));
+                    .with_local_input_index(i)
+                    .at_input(crate::error::InputLocation::Clip(i)));
             }
             total = total
                 .checked_add(frames - head)
@@ -284,13 +296,14 @@ impl Timeline {
         if let Some(limit) = limit {
             total = total.min(limit);
         }
-        for (_, effect) in effects {
+        for (index, (_, effect)) in plan.effects.iter().enumerate() {
             let (super::Effect::FadeIn { frames } | super::Effect::FadeOut { frames }) = *effect
             else {
                 continue;
             };
-            if frames == 0 || u64::from(frames) > total || total > i32::MAX as u64 {
-                return Err(invalid(op, "fade must fit inside the output frame range"));
+            if u64::from(frames) > total || total > i32::MAX as u64 {
+                return Err(invalid(op, "fade must fit inside the output frame range")
+                    .at_input(crate::error::InputLocation::Effect(index)));
             }
         }
         Ok((
@@ -313,7 +326,7 @@ impl Timeline {
         &self,
         graph: &mut String,
         fps: u32,
-        transitions: &[(usize, Transition)],
+        sequence: &[(Option<Transition>, Clip<'_>)],
     ) {
         let mut parts = Vec::new();
         for (i, &length) in self.lengths.iter().enumerate() {
@@ -333,8 +346,10 @@ impl Timeline {
             }
             append_slices(graph, i, &slices);
         }
-        for &(i, t) in transitions {
-            t.join(graph, i, fps);
+        for (i, (transition, _)) in sequence.iter().enumerate().skip(1) {
+            if let Some(t) = transition {
+                t.join(graph, i - 1, fps);
+            }
         }
         for part in &parts {
             graph.push_str(&format!("[{part}]"));
@@ -394,7 +409,7 @@ pub(super) async fn count_filtered(
     }
     cmd.args(["-fps_mode", "passthrough", "-f", "null", "-"]);
     let out = runner
-        .run(op, LocalStage::Probe, Tool::Ffmpeg, cmd, 16 * 1024)
+        .run(op, Stage::Probe, Tool::Ffmpeg, cmd, 16 * 1024)
         .await?;
     tools::progress_value(&out, op, "frame=")
 }

@@ -10,7 +10,7 @@ async fn webp_accepts_coalesced_holds_but_rejects_wrong_durations() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("preview.webp");
     tokio::fs::write(&file, bytes).await.unwrap();
-    let canvas = Canvas::exact(4, 4);
+    let canvas = Canvas::new(4, 4);
     verify_webp(&file, canvas, 3, 10).await.unwrap();
     assert!(verify_webp(&file, canvas, 2, 10).await.is_err());
     assert!(verify_webp(&file, canvas, 3, 25).await.is_err());

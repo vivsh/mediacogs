@@ -1,5 +1,5 @@
 use super::{
-    ExecuteLocal, LocalRequest, MediaProcessor,
+    Execute, MediaProcessor, Request,
     client::private,
     diagnostic::*,
     probe::{MediaInfo, MediaProfile, ProbeMedia, StreamInfo, StreamKind, ValidateMedia, bad},
@@ -12,7 +12,7 @@ use tokio::io::AsyncBufReadExt;
 
 pub(super) const AUDIO: &str = "wav,mp3,flac,ogg,mov,aac,aiff,matroska,webm";
 const FORMATS: &str = "wav,mp3,flac,ogg,mov,aac,aiff,matroska,webm,png_pipe,jpeg_pipe,webp_pipe";
-const TIME_OP: &str = "measure_picture_timing";
+const TIME_OP: &str = MeasurePictureTiming::OPERATION;
 /// Playback span and average interval derived from actual frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PictureTiming {
@@ -29,12 +29,12 @@ pub enum DurationBasis {
     /// Prefer audio stream duration with container fallback.
     StreamOrContainer,
 }
-impl ExecuteLocal<ProbeMedia<'_>> for MediaProcessor {
+impl Execute<ProbeMedia<'_>> for MediaProcessor {
     async fn execute(&self, req: ProbeMedia<'_>) -> Result<MediaInfo, MediaError> {
         if let Some(info) = super::still_codec::probe(req.input).await? {
             return Ok(info);
         }
-        metadata(self, req.input, "probe_media").await
+        metadata(self, req.input, ProbeMedia::OPERATION).await
     }
 }
 /// Measures a positive audio duration.
@@ -42,11 +42,20 @@ impl ExecuteLocal<ProbeMedia<'_>> for MediaProcessor {
 #[non_exhaustive]
 pub struct AudioDuration<'a> {
     /// Local input file.
-    pub input: &'a Path,
+    pub(super) input: &'a Path,
     /// Duration measurement basis.
-    pub basis: DurationBasis,
+    pub(super) basis: DurationBasis,
 }
 impl<'a> AudioDuration<'a> {
+    /// Returns the requested input.
+    pub fn input(&self) -> &'a Path {
+        self.input
+    }
+    /// Returns the requested basis.
+    pub fn get_basis(&self) -> DurationBasis {
+        self.basis
+    }
+
     /// Constructs the required inputs for AudioDuration.
     pub fn new(input: &'a Path) -> Self {
         Self {
@@ -55,18 +64,20 @@ impl<'a> AudioDuration<'a> {
         }
     }
     /// Duration measurement basis.
-    pub fn with_basis(mut self, value: DurationBasis) -> Self {
+    #[must_use]
+    pub fn basis(mut self, value: DurationBasis) -> Self {
         self.basis = value;
         self
     }
 }
 impl private::Sealed for AudioDuration<'_> {}
-impl LocalRequest for AudioDuration<'_> {
+impl Request for AudioDuration<'_> {
     type Output = Duration;
+    const OPERATION: &'static str = "audio_duration";
 }
-impl ExecuteLocal<AudioDuration<'_>> for MediaProcessor {
+impl Execute<AudioDuration<'_>> for MediaProcessor {
     async fn execute(&self, req: AudioDuration<'_>) -> Result<Duration, MediaError> {
-        duration(self, req, "audio_duration").await
+        duration(self, req, AudioDuration::OPERATION).await
     }
 }
 /// Counts decoded samples on the requested clock.
@@ -74,21 +85,31 @@ impl ExecuteLocal<AudioDuration<'_>> for MediaProcessor {
 #[non_exhaustive]
 pub struct CountAudioSamples<'a> {
     /// Local input file.
-    pub input: &'a Path,
+    pub(super) input: &'a Path,
     /// Requested sample clock in Hz.
-    pub at_rate_hz: u32,
+    pub(super) at_rate_hz: u32,
 }
 impl<'a> CountAudioSamples<'a> {
+    /// Returns the requested input.
+    pub fn input(&self) -> &'a Path {
+        self.input
+    }
+    /// Returns the requested at rate hz.
+    pub fn at_rate_hz(&self) -> u32 {
+        self.at_rate_hz
+    }
+
     /// Constructs the required inputs for CountAudioSamples.
     pub fn new(input: &'a Path, at_rate_hz: u32) -> Self {
         Self { input, at_rate_hz }
     }
 }
 impl private::Sealed for CountAudioSamples<'_> {}
-impl LocalRequest for CountAudioSamples<'_> {
+impl Request for CountAudioSamples<'_> {
     type Output = u64;
+    const OPERATION: &'static str = "count_audio_samples";
 }
-impl ExecuteLocal<CountAudioSamples<'_>> for MediaProcessor {
+impl Execute<CountAudioSamples<'_>> for MediaProcessor {
     async fn execute(&self, req: CountAudioSamples<'_>) -> Result<u64, MediaError> {
         samples(self, req).await
     }
@@ -98,33 +119,39 @@ impl ExecuteLocal<CountAudioSamples<'_>> for MediaProcessor {
 #[non_exhaustive]
 pub struct MeasurePictureTiming<'a> {
     /// Local input file.
-    pub input: &'a Path,
+    pub(super) input: &'a Path,
 }
 impl<'a> MeasurePictureTiming<'a> {
+    /// Returns the requested input.
+    pub fn input(&self) -> &'a Path {
+        self.input
+    }
+
     /// Constructs the required inputs for MeasurePictureTiming.
     pub fn new(input: &'a Path) -> Self {
         Self { input }
     }
 }
 impl private::Sealed for MeasurePictureTiming<'_> {}
-impl LocalRequest for MeasurePictureTiming<'_> {
+impl Request for MeasurePictureTiming<'_> {
     type Output = PictureTiming;
+    const OPERATION: &'static str = "measure_picture_timing";
 }
-impl ExecuteLocal<MeasurePictureTiming<'_>> for MediaProcessor {
+impl Execute<MeasurePictureTiming<'_>> for MediaProcessor {
     async fn execute(&self, req: MeasurePictureTiming<'_>) -> Result<PictureTiming, MediaError> {
         timing(self, req, TIME_OP).await
     }
 }
-impl ExecuteLocal<ValidateMedia<'_>> for MediaProcessor {
+impl Execute<ValidateMedia<'_>> for MediaProcessor {
     async fn execute(&self, req: ValidateMedia<'_>) -> Result<(), MediaError> {
         if matches!(req.expected, MediaProfile::Image)
-            && super::lossless_jpeg::normalize(self, req.input.into(), 0)
+            && super::lossless_jpeg::normalize(self, req.input.into(), 0, ValidateMedia::OPERATION)
                 .await?
                 .is_some()
         {
             return Ok(());
         }
-        verify(self, "validate_media", req.input, req.expected).await
+        verify(self, ValidateMedia::OPERATION, req.input, req.expected).await
     }
 }
 
@@ -193,7 +220,7 @@ pub(super) async fn read(
     cmd.args(["-show_entries","format=duration:format_tags=major_brand:stream=codec_name,codec_type,color_transfer,width,height,start_time,duration,nb_frames,sample_rate,channels:stream_disposition=attached_pic","-of","json"]);
     tools::input(&mut cmd, formats, path, op)?;
     let bytes = r
-        .run(op, LocalStage::Probe, Tool::Ffprobe, cmd, 4 * 1024 * 1024)
+        .run(op, Stage::Probe, Tool::Ffprobe, cmd, 4 * 1024 * 1024)
         .await?;
     let raw: ProbeOutput = serde_json::from_slice(&bytes).map_err(|e| {
         bad(op, "invalid ffprobe metadata").with_source(MediaError::new(
@@ -218,7 +245,7 @@ pub(super) async fn read(
             _ => StreamKind::Other,
         };
         let canvas = match (s.width, s.height) {
-            (Some(w), Some(h)) if w > 0 && h > 0 => Some(Canvas::exact(w, h)),
+            (Some(w), Some(h)) if w > 0 && h > 0 => Some(Canvas::new(w, h)),
             (None, None) => None,
             _ => return Err(bad(op, "invalid raster dimensions")),
         };
@@ -299,7 +326,7 @@ async fn frames(
     tools::staged(
         op,
         None,
-        LocalStage::Probe,
+        Stage::Probe,
         "Measurement completed",
         async |temp| {
             let output = temp.join("frames");
@@ -320,15 +347,15 @@ async fn frames(
                 path,
                 op,
             )?;
-            r.run(op, LocalStage::Probe, Tool::Ffprobe, cmd, 0).await?;
+            r.run(op, Stage::Probe, Tool::Ffprobe, cmd, 0).await?;
             let file = tokio::fs::File::open(&output)
                 .await
-                .map_err(|e| io_error(op, LocalStage::Probe, e))?;
+                .map_err(|e| io_error(op, Stage::Probe, e))?;
             let mut lines = tokio::io::BufReader::new(file).lines();
             while let Some(line) = lines
                 .next_line()
                 .await
-                .map_err(|e| io_error(op, LocalStage::Probe, e))?
+                .map_err(|e| io_error(op, Stage::Probe, e))?
             {
                 if !line.is_empty() {
                     visit(&line)?;
@@ -349,12 +376,10 @@ pub(super) async fn samples(
     r: &impl Runner,
     req: CountAudioSamples<'_>,
 ) -> Result<u64, MediaError> {
-    const OP: &str = "count_audio_samples";
+    const OP: &str = CountAudioSamples::OPERATION;
     if req.at_rate_hz == 0 {
-        return Err(
-            LocalMediaDiagnostic::new(LocalStage::Validation, LocalIssue::InvalidRequest)
-                .error(OP, "sample rate must be positive"),
-        );
+        return Err(Diagnostic::new(Stage::Validation, Issue::InvalidRequest)
+            .error(OP, "sample rate must be positive"));
     }
     let rate = metadata(r, req.input, OP)
         .await?
@@ -451,9 +476,7 @@ async fn picture_clock(
         "compact=p=0:nk=0",
     ]);
     tools::input(&mut cmd, tools::VIDEO, path, op)?;
-    let bytes = r
-        .run(op, LocalStage::Probe, Tool::Ffprobe, cmd, 4096)
-        .await?;
+    let bytes = r.run(op, Stage::Probe, Tool::Ffprobe, cmd, 4096).await?;
     let record = std::str::from_utf8(&bytes)
         .map_err(|_| bad(op, "invalid picture stream record"))?
         .trim();
@@ -545,10 +568,23 @@ pub(super) async fn verify(
     path: &Path,
     profile: MediaProfile,
 ) -> Result<(), MediaError> {
+    if matches!(profile, MediaProfile::Image | MediaProfile::Png) {
+        return super::still_codec::validate(op, path, profile).await;
+    }
+    verify_container(r, op, path, profile).await.map(drop)
+}
+
+/// Validates and decodes one staged container, returning the metadata already read.
+pub(super) async fn verify_container(
+    r: &impl Runner,
+    op: &'static str,
+    path: &Path,
+    profile: MediaProfile,
+) -> Result<MediaInfo, MediaError> {
     use MediaProfile::*;
     let formats = match profile {
         Audio => AUDIO,
-        Image | Png => return super::still_codec::validate(op, path, profile).await,
+        Image | Png => return Err(super::image::invalid(op, "expected a container profile")),
         Video => tools::VIDEO,
         WavPcm24Stereo48Khz => "wav",
         Mp4H264Aac => "mov",
@@ -575,10 +611,8 @@ pub(super) async fn verify(
         Image | Png | Video => info.picture().is_some(),
     };
     if !compatible {
-        return Err(
-            LocalMediaDiagnostic::new(LocalStage::Verification, LocalIssue::InvalidMedia)
-                .error(op, format!("Media does not satisfy {profile:?}")),
-        );
+        return Err(Diagnostic::new(Stage::Verification, Issue::InvalidMedia)
+            .error(op, format!("Media does not satisfy {profile:?}")));
     }
     let mut cmd = tools::command(Tool::Ffmpeg);
     tools::input(&mut cmd, formats, path, op)?;
@@ -594,26 +628,23 @@ pub(super) async fn verify(
         cmd.args(["-map", "0:a:0"]);
     }
     cmd.args(["-f", "null", "-"]);
-    r.run(op, LocalStage::Verification, Tool::Ffmpeg, cmd, 0)
-        .await?;
-    Ok(())
+    r.run(op, Stage::Verification, Tool::Ffmpeg, cmd, 0).await?;
+    Ok(info)
 }
 /// Check that the actual output raster matches the promised dimensions.
-pub(super) async fn verify_size(
-    r: &impl Runner,
+pub(super) fn verify_size(
+    info: &MediaInfo,
     op: &'static str,
-    path: &Path,
     expected: Canvas,
 ) -> Result<(), MediaError> {
-    let actual = metadata(r, path, op)
-        .await?
+    let actual = info
         .picture()
         .and_then(|s| s.canvas)
         .ok_or_else(|| bad(op, "missing output dimensions"))?;
     if actual != expected {
-        return Err(LocalMediaDiagnostic::new(
-            LocalStage::Verification,
-            LocalIssue::SizeMismatch { expected, actual },
+        return Err(Diagnostic::new(
+            Stage::Verification,
+            Issue::SizeMismatch { expected, actual },
         )
         .error(
             op,

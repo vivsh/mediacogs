@@ -1,10 +1,4 @@
-#[cfg(feature = "ffmpeg")]
-use super::{ExecuteLocal, MediaProcessor};
-use super::{
-    ImageEncoding, ImageInput, ImageOutput, Layer,
-    client::{LocalRequest, private},
-    diagnostic::*,
-};
+use super::{ImageInput, Layer, diagnostic::*};
 use crate::{Canvas, MediaError};
 /// Source fitting rule applied before layers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -16,7 +10,7 @@ pub enum Framing {
     Cover,
 }
 /// Rectangle in encoded source pixels, with a top-left origin.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Rect {
     /// x in source pixels.
@@ -41,7 +35,7 @@ impl Rect {
 }
 
 /// Target size and framing for a fitted image.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Fit {
     /// Exact output size.
@@ -52,11 +46,11 @@ pub struct Fit {
 impl Fit {
     /// Fits the entire source inside the box.
     pub fn contain(width: u32, height: u32) -> Self {
-        Self::new(Canvas::exact(width, height), Framing::Contain)
+        Self::new(Canvas::new(width, height), Framing::Contain)
     }
     /// Crops to fill the box.
     pub fn cover(width: u32, height: u32) -> Self {
-        Self::new(Canvas::exact(width, height), Framing::Cover)
+        Self::new(Canvas::new(width, height), Framing::Cover)
     }
 
     /// Constructs the required inputs for Fit.
@@ -64,101 +58,80 @@ impl Fit {
         Self { canvas, framing }
     }
 }
-#[derive(Debug)]
-pub(super) enum Base<'a> {
-    Image(ImageInput<'a>),
+/// Starting pixels of a reusable image composition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageBase<'a> {
+    /// Decode the borrowed image when executed.
+    Source(ImageInput<'a>),
+    /// An exact, transparent canvas.
     Blank(Canvas),
 }
-/// Renders one transformed still; defaults to RGBA PNG.
-#[derive(Debug)]
-#[non_exhaustive]
-pub struct RenderImage<'a> {
-    /// Source still.
-    pub(super) base: Base<'a>,
-    /// Destination for the verified encoded still.
-    pub output: ImageOutput<'a>,
-    /// Output codec and encoding controls.
-    pub encoding: ImageEncoding,
-    /// Crop in source coordinates.
-    pub crop: Option<Rect>,
-    /// Output canvas and framing.
-    pub fit: Option<Fit>,
-    /// Layers composited in insertion order after crop and fit.
-    pub(super) layers: Vec<Layer<'a>>,
+
+/// A still composition that can be exported repeatedly.
+#[derive(Clone, Debug)]
+pub struct Image<'a> {
+    base: ImageBase<'a>,
+    crop: Option<Rect>,
+    fit: Option<Fit>,
+    layers: Vec<Layer<'a>>,
 }
-impl<'a> RenderImage<'a> {
-    /// Constructs the required inputs for RenderImage.
-    pub fn new(input: impl Into<ImageInput<'a>>, output: impl Into<ImageOutput<'a>>) -> Self {
-        Self::from_base(Base::Image(input.into()), output)
-    }
-    /// Starts with a transparent canvas of 1–8192 pixels per axis.
-    pub fn blank(canvas: Canvas, output: impl Into<ImageOutput<'a>>) -> Self {
-        Self::from_base(Base::Blank(canvas), output)
-    }
-    /// Returns the original input for a source-backed render.
-    pub fn input(&self) -> Option<ImageInput<'a>> {
-        match self.base {
-            Base::Image(input) => Some(input),
-            _ => None,
-        }
-    }
-    /// Returns the initial transparent canvas, before any crop or fit.
-    pub fn blank_canvas(&self) -> Option<Canvas> {
-        match self.base {
-            Base::Blank(c) => Some(c),
-            Base::Image(_) => None,
-        }
-    }
-    /// Borrows the layers in paint order.
-    pub fn layers(&self) -> &[Layer<'a>] {
-        &self.layers
-    }
-    fn from_base(base: Base<'a>, output: impl Into<ImageOutput<'a>>) -> Self {
+
+impl<'a> Image<'a> {
+    /// Builds a composition over an encoded image. Reads the source during execution.
+    pub fn open(input: impl Into<ImageInput<'a>>) -> Self {
         Self {
-            base,
-            output: output.into(),
-            encoding: ImageEncoding::Png,
+            base: ImageBase::Source(input.into()),
             crop: None,
             fit: None,
             layers: Vec::new(),
         }
     }
-    /// Selects an output encoding independent of the destination filename.
-    pub fn with_encoding(mut self, encoding: ImageEncoding) -> Self {
-        self.encoding = encoding;
+    /// Builds a transparent canvas. Dimensions are checked during execution.
+    pub fn blank(canvas: Canvas) -> Self {
+        Self {
+            base: ImageBase::Blank(canvas),
+            crop: None,
+            fit: None,
+            layers: Vec::new(),
+        }
+    }
+    /// Selects a region in source coordinates before fitting.
+    #[must_use]
+    pub fn crop(mut self, rect: Rect) -> Self {
+        self.crop = Some(rect);
         self
     }
-    /// Crop in source coordinates.
-    pub fn with_crop(mut self, value: Rect) -> Self {
-        self.crop = Some(value);
-        self
-    }
-    /// Adds an image or text layer on top of the layers already added.
-    pub fn with_layer(mut self, layer: Layer<'a>) -> Self {
-        self.layers.push(layer);
-        self
-    }
-}
-impl private::Sealed for RenderImage<'_> {}
-impl LocalRequest for RenderImage<'_> {
-    type Output = ();
-}
-#[cfg(feature = "ffmpeg")]
-impl ExecuteLocal<RenderImage<'_>> for MediaProcessor {
-    async fn execute(&self, req: RenderImage<'_>) -> Result<(), MediaError> {
-        super::still::render(Some(self), req).await
-    }
-}
-
-impl RenderImage<'_> {
     /// Fits the cropped source onto an exact output canvas.
-    pub fn with_fit(mut self, fit: Fit) -> Self {
+    #[must_use]
+    pub fn fit(mut self, fit: Fit) -> Self {
         self.fit = Some(fit);
         self
     }
+    /// Appends one layer above the previous layers.
+    #[must_use]
+    pub fn layer(mut self, layer: impl Into<Layer<'a>>) -> Self {
+        self.layers.push(layer.into());
+        self
+    }
+    /// Returns the source or blank canvas before any edits.
+    pub fn base(&self) -> ImageBase<'a> {
+        self.base
+    }
+    /// Returns the crop in source coordinates, if specified.
+    pub fn get_crop(&self) -> Option<Rect> {
+        self.crop
+    }
+    /// Returns the requested output fit, if specified.
+    pub fn get_fit(&self) -> Option<Fit> {
+        self.fit
+    }
+    /// Borrows the layers in paint order.
+    pub fn layers(&self) -> &[Layer<'a>] {
+        &self.layers
+    }
 }
 pub(crate) fn invalid(op: &'static str, msg: &str) -> MediaError {
-    LocalMediaDiagnostic::new(LocalStage::Validation, LocalIssue::InvalidRequest).error(op, msg)
+    Diagnostic::new(Stage::Validation, Issue::InvalidRequest).error(op, msg)
 }
 /// Shared outer limit for explicit still canvases and shaped text.
 pub(super) const STILL_EDGE: u32 = 8192;
@@ -172,7 +145,7 @@ pub(super) fn still_size(canvas: Canvas, op: &'static str) -> Result<(u32, u32),
         ));
     }
     super::still_codec::buffer_limit(w, h, 4)
-        .map_err(|e| super::still_codec::failure(op, LocalStage::Validation, None, e))?;
+        .map_err(|e| super::still_codec::failure(op, Stage::Validation, None, e))?;
     Ok((w, h))
 }
 /// Check thumbnail and video bounds, including even video dimensions required by the pixel format.

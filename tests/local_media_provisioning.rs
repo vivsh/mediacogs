@@ -7,8 +7,8 @@
     )
 ))]
 use mediacogs::{
-    ErrorKind, MediaProcessorOptions,
     downloads::{self, Package},
+    error::ErrorKind,
 };
 
 /// Explicit package installation supplies the executables needed with PATH empty.
@@ -18,9 +18,7 @@ async fn downloaded_ffmpeg_runs_without_path() {
     const CHILD: &str = "MEDIACOGS_DOWNLOADS_TEST_DIR";
     if let Some(dir) = std::env::var_os(CHILD) {
         let release = downloads::install(Package::Ffmpeg, &dir).await.unwrap();
-        MediaProcessorOptions::default()
-            .with_tools(release.join("ffmpeg"), release.join("ffprobe"))
-            .create()
+        mediacogs::MediaProcessor::with_tools(release.join("ffmpeg"), release.join("ffprobe"))
             .await
             .unwrap();
         assert_eq!(
@@ -31,7 +29,7 @@ async fn downloaded_ffmpeg_runs_without_path() {
             .await
             .unwrap();
         let err = downloads::install(Package::Ffmpeg, &dir).await.unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidResponse);
+        assert_eq!(err.kind(), ErrorKind::InvalidPackage);
         assert!(err.to_string().contains("ffprobe"));
         return;
     }

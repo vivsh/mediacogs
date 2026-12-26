@@ -1,9 +1,13 @@
 #![cfg(feature = "ffmpeg")]
 
 use mediacogs::{
-    Anchor, AudioClip, AudioMix, AudioTime, Blend, Canvas, Clip, ClipTiming, Fit, Font, FontStyle,
-    Framing, Gradient, ImageProcessor, Layer, LocalIssue, MeasureText, MediaProcessorOptions, Rect,
-    RenderImage, RenderText, RenderVideo, Size, TextBox, TextOverflow, Transition, VideoAudio,
+    AudioMix, Canvas, Fit, ImageProcessor, Layer, Rect, Text,
+    audio::{AudioClip, AudioTime},
+    error::Issue,
+    geometry::{Anchor, Framing, Size},
+    layer::{Blend, Gradient},
+    text::{Font, FontStyle, TextBox, TextOverflow},
+    video::{ClipAudio, ClipTiming, Transition},
 };
 use std::{io::Cursor, path::Path, process::Command};
 
@@ -17,7 +21,7 @@ fn title_font() -> &'static Path {
 async fn render_text(value: &str, style: TextBox<'_>) -> Vec<u8> {
     let mut png = Vec::new();
     ImageProcessor::new()
-        .execute(RenderText::new(style, value, &mut png))
+        .execute(mediacogs::Text::new(value, style).png().to_buffer(&mut png))
         .await
         .unwrap();
     png
@@ -27,26 +31,25 @@ async fn render_text(value: &str, style: TextBox<'_>) -> Vec<u8> {
 async fn text_custom_font_file_and_bytes_match_and_can_be_reused() {
     let font = std::fs::read(title_font()).unwrap();
     let style = TextBox::tight()
-        .with_font_size(Size::pixels(42))
-        .with_weight(700)
-        .with_padding(16, 10)
-        .with_outline([5, 10, 40, 255], 2)
-        .with_shadow([0, 0, 0, 155], (2, 5), 3);
+        .font_size(Size::pixels(42))
+        .weight(700)
+        .padding(16, 10)
+        .outline([5, 10, 40, 255], 2)
+        .shadow([0, 0, 0, 155], (2, 5), 3);
     let disk = tempfile::tempdir().unwrap();
     let png = disk.path().join("title.png");
     ImageProcessor::new()
-        .execute(RenderText::new(
-            style.with_font(Font::file(title_font())),
-            "A Journey Through Delhi",
-            &png,
-        ))
+        .execute(
+            mediacogs::Text::new(
+                "A Journey Through Delhi",
+                style.font(Font::file(title_font())),
+            )
+            .png()
+            .to_file(&png),
+        )
         .await
         .unwrap();
-    let bytes = render_text(
-        "A Journey Through Delhi",
-        style.with_font(Font::bytes(&font)),
-    )
-    .await;
+    let bytes = render_text("A Journey Through Delhi", style.font(Font::bytes(&font))).await;
     assert_eq!(std::fs::read(&png).unwrap(), bytes);
     let styled = image::load_from_memory(&bytes).unwrap().to_rgba8();
     assert_eq!(styled[(0, 0)][3], 0);
@@ -62,11 +65,14 @@ async fn text_custom_font_file_and_bytes_match_and_can_be_reused() {
     let mut out = Vec::new();
     ImageProcessor::new()
         .execute(
-            RenderImage::new(backdrop.get_ref(), &mut out).with_layer(
-                Layer::image(&png)
-                    .at(Anchor::Center)
-                    .with_blend(Blend::Screen),
-            ),
+            mediacogs::Image::open(backdrop.get_ref())
+                .layer(
+                    Layer::image(&png)
+                        .anchor(Anchor::Center)
+                        .blend(Blend::Screen),
+                )
+                .png()
+                .to_buffer(&mut out),
         )
         .await
         .unwrap();
@@ -78,16 +84,16 @@ async fn text_custom_font_file_and_bytes_match_and_can_be_reused() {
 #[tokio::test]
 async fn text_wraps_and_shapes_hindi_and_failed_render_preserves_output() {
     let style = TextBox::tight()
-        .with_font_size(Size::pixels(42))
-        .with_alignment(Anchor::Center);
+        .font_size(Size::pixels(42))
+        .align(Anchor::Center);
     let text = "नई दिल्ली • New Delhi\nनमस्ते दुनिया";
     let bare = render_text(text, style).await;
     let wrap = render_text(
         text,
         TextBox::wrapped(165)
-            .with_font_size(42)
-            .with_alignment(Anchor::Center)
-            .with_line_spacing(1.8),
+            .font_size(42)
+            .align(Anchor::Center)
+            .line_spacing(1.8),
     )
     .await;
     let a = image::load_from_memory(&bare).unwrap();
@@ -95,37 +101,44 @@ async fn text_wraps_and_shapes_hindi_and_failed_render_preserves_output() {
     assert!(a.width() > b.width() && a.height() < b.height());
     let mut output = vec![1, 2, 3];
     let err = ImageProcessor::new()
-        .execute(RenderText::new(
-            style.with_font(Font::bytes(b"invalid")),
-            text,
-            &mut output,
-        ))
+        .execute(
+            mediacogs::Text::new(text, style.font(Font::bytes(b"invalid")))
+                .png()
+                .to_buffer(&mut output),
+        )
         .await
         .unwrap_err();
-    assert_eq!(err.local_media().unwrap().input_index, Some(0));
+    assert_eq!(err.diagnostic().unwrap().input_index, Some(0));
     assert_eq!(output, [1, 2, 3]);
     let err = ImageProcessor::new()
-        .execute(RenderText::new(
-            style.with_font(Font::file(title_font())),
-            "Title \u{10330}",
-            &mut output,
-        ))
+        .execute(
+            mediacogs::Text::new("Title \u{10330}", style.font(Font::file(title_font())))
+                .png()
+                .to_buffer(&mut output),
+        )
         .await
         .unwrap_err();
     assert!(err.to_string().contains("missing a glyph"));
     let err = ImageProcessor::new()
-        .execute(RenderText::new(
-            style
-                .with_font_style(FontStyle::Italic)
-                .with_font(Font::file(title_font())),
-            "title",
-            &mut output,
-        ))
+        .execute(
+            mediacogs::Text::new(
+                "title",
+                style
+                    .font_style(FontStyle::Italic)
+                    .font(Font::file(title_font())),
+            )
+            .png()
+            .to_buffer(&mut output),
+        )
         .await
         .unwrap_err();
     assert!(err.to_string().contains("requested weight and style"));
     let err = ImageProcessor::new()
-        .execute(RenderText::new(TextBox::fixed(2, 2), "title", &mut output))
+        .execute(
+            mediacogs::Text::new("title", TextBox::fixed(2, 2))
+                .png()
+                .to_buffer(&mut output),
+        )
         .await
         .unwrap_err();
     assert!(err.to_string().contains("exceeds"));
@@ -135,9 +148,9 @@ async fn text_wraps_and_shapes_hindi_and_failed_render_preserves_output() {
 #[tokio::test]
 async fn transparent_text_fill_preserves_outline_and_shadow() {
     let style = TextBox::tight()
-        .with_color([255, 255, 255, 0])
-        .with_outline([255, 0, 0, 255], 3)
-        .with_shadow([0, 255, 0, 255], (24, 24), 0);
+        .color([255, 255, 255, 0])
+        .outline([255, 0, 0, 255], 3)
+        .shadow([0, 255, 0, 255], (24, 24), 0);
     let bytes = render_text("Title", style).await;
     let rendered = image::load_from_memory(&bytes).unwrap().into_rgba8();
     assert!(rendered.pixels().any(|p| p.0 == [255, 0, 0, 255]));
@@ -240,28 +253,28 @@ async fn real_timed_moving_overlay_preserves_clock_audio_and_atomic_output() {
             music.to_str().unwrap(),
         ],
     );
-    let m = MediaProcessorOptions::default().create().await.unwrap();
+    let m = mediacogs::MediaProcessor::system().await.unwrap();
     let clean = dir.path().join("clean.mp4");
     let mixed = dir.path().join("mixed.mp4");
     for (path, with_layer) in [(&clean, false), (&mixed, true)] {
-        let mix = AudioMix::new([
-            AudioClip::new(&music).with_trim(AudioTime::Samples(0)..AudioTime::Samples(96_000))
+        let mix = AudioMix::from_iter([
+            AudioClip::new(&music).trim(AudioTime::Samples(0)..AudioTime::Samples(96_000))
         ]);
-        let req = RenderVideo::new([first.as_path(), second.as_path()], path)
-            .with_timing(ClipTiming::Duration)
-            .with_canvas(Canvas::exact(64, 64))
-            .with_audio_mix(&mix);
+        let req = mediacogs::Video::from_iter([first.as_path(), second.as_path()])
+            .timing(ClipTiming::Duration)
+            .canvas(Canvas::new(64, 64))
+            .soundtrack(&mix);
         let req = if with_layer {
-            req.with_layer(Layer::video(&motion).with_source_offset(4).during(18..30))
+            req.layer(Layer::video(&motion, 4).during(18..30))
         } else {
             req
         };
-        m.execute(req).await.unwrap_or_else(|error| {
+        m.execute(req.mp4(path)).await.unwrap_or_else(|error| {
             panic!(
                 "{with_layer}: {error}: {}",
                 String::from_utf8_lossy(
                     error
-                        .local_media()
+                        .diagnostic()
                         .and_then(|d| d.stderr())
                         .map_or(&[], |e| e.bytes())
                 )
@@ -315,20 +328,25 @@ async fn real_timed_moving_overlay_preserves_clock_audio_and_atomic_output() {
     let failed = dir.path().join("short.mp4");
     let err = m
         .execute(
-            RenderVideo::new([first.as_path(), second.as_path()], &failed)
-                .with_timing(ClipTiming::Duration)
-                .with_layer(Layer::video(&motion).with_source_offset(23).during(18..30)),
+            mediacogs::Video::from_iter([first.as_path(), second.as_path()])
+                .timing(ClipTiming::Duration)
+                .layer(Layer::video(&motion, 23).during(18..30))
+                .mp4(&failed),
         )
         .await
         .unwrap_err();
-    assert_eq!(err.local_media().unwrap().input_index, Some(2));
+    assert_eq!(err.diagnostic().unwrap().input_index, Some(2));
     assert!(!failed.exists());
     std::fs::write(&failed, b"existing").unwrap();
     let err = m
-        .execute(RenderVideo::new([first.as_path()], &failed).with_timing(ClipTiming::Duration))
+        .execute(
+            mediacogs::Video::from_iter([first.as_path()])
+                .timing(ClipTiming::Duration)
+                .mp4(&failed),
+        )
         .await
         .unwrap_err();
-    assert_eq!(err.local_media().unwrap().issue, LocalIssue::TargetExists);
+    assert_eq!(err.diagnostic().unwrap().issue, Issue::TargetExists);
     assert_eq!(std::fs::read(&failed).unwrap(), b"existing");
 }
 
@@ -344,7 +362,7 @@ async fn real_blends_match_still_pixels_and_layer_fades() {
     image::RgbaImage::from_pixel(64, 64, image::Rgba([192, 192, 192, 128]))
         .save(&layer)
         .unwrap();
-    let m = MediaProcessorOptions::default().create().await.unwrap();
+    let m = mediacogs::MediaProcessor::system().await.unwrap();
     for mode in [
         Blend::Normal,
         Blend::Multiply,
@@ -354,18 +372,29 @@ async fn real_blends_match_still_pixels_and_layer_fades() {
     ] {
         let path_out = dir.path().join(format!("{mode:?}.mp4"));
         let options = Layer::image(&layer)
-            .with_fit(Fit::new(Canvas::exact(64, 64), Framing::Contain))
-            .with_blend(mode);
+            .sizing(mediacogs::layer::Sizing::Fit(Fit::new(
+                Canvas::new(64, 64),
+                Framing::Contain,
+            )))
+            .blend(mode);
         let mut png = Vec::new();
         ImageProcessor::new()
-            .execute(RenderImage::new(&path, &mut png).with_layer(options.clone()))
+            .execute(
+                mediacogs::Image::open(&path)
+                    .layer(options.clone())
+                    .png()
+                    .to_buffer(&mut png),
+            )
             .await
             .unwrap();
         let expected = image::load_from_memory(&png).unwrap().into_rgb8()[(32, 32)][0];
         m.execute(
-            RenderVideo::new([Clip::image(&path, 8)], &path_out)
-                .with_framing(Framing::Cover)
-                .with_layer(options.with_fade_in(2).with_fade_out(2).during(1..7)),
+            mediacogs::Video::from_iter([mediacogs::video::Clip::Still(
+                mediacogs::video::Still::new(&path, 8),
+            )])
+            .framing(Framing::Cover)
+            .layer(options.fade_in(2).fade_out(2).during(1..7))
+            .mp4(&path_out),
         )
         .await
         .unwrap();
@@ -410,17 +439,22 @@ async fn still_layer_fit_order_and_clipping_are_deterministic() {
     let processor = ImageProcessor::new();
     processor
         .execute(
-            RenderImage::new(&base, &mut output)
-                .with_layer(
+            mediacogs::Image::open(&base)
+                .layer(
                     Layer::image(&red)
-                        .with_fit(Fit::new(Canvas::exact(10, 10), Framing::Contain))
+                        .sizing(mediacogs::layer::Sizing::Fit(Fit::new(
+                            Canvas::new(10, 10),
+                            Framing::Contain,
+                        )))
                         .offset(-3, 0),
                 )
-                .with_layer(
+                .layer(
                     Layer::image(&blue)
-                        .with_width(Size::percent_of_width(15.))
+                        .sizing(mediacogs::layer::Sizing::Width(Size::width_percent(15.)))
                         .offset(1, 4),
-                ),
+                )
+                .png()
+                .to_buffer(&mut output),
         )
         .await
         .unwrap();
@@ -429,20 +463,25 @@ async fn still_layer_fit_order_and_clipping_are_deterministic() {
     assert_eq!(img[(0, 4)].0, [255, 0, 0, 255]);
     assert_eq!(img[(1, 4)].0, [0, 0, 255, 255]);
     assert_eq!(img[(7, 4)][3], 0);
-    let error = processor
+    processor
         .execute(
-            RenderImage::new(&base, &mut output).with_layer(
-                Layer::image(&red)
-                    .with_width(Size::pixels(2))
-                    .with_fit(Fit::new(Canvas::exact(10, 10), Framing::Cover)),
-            ),
+            mediacogs::Image::open(&base)
+                .layer(
+                    Layer::image(&red)
+                        .sizing(mediacogs::layer::Sizing::Width(Size::pixels(2)))
+                        .sizing(mediacogs::layer::Sizing::Fit(Fit::cover(10, 10))),
+                )
+                .png()
+                .to_buffer(&mut output),
         )
         .await
-        .unwrap_err();
-    assert_eq!(error.local_media().unwrap().input_index, Some(1));
+        .unwrap();
     let error = processor
         .execute(
-            RenderImage::new(&base, &mut output).with_layer(Layer::video(Path::new("unused.mp4"))),
+            mediacogs::Image::open(&base)
+                .layer(Layer::video(Path::new("unused.mp4"), 0))
+                .png()
+                .to_buffer(&mut output),
         )
         .await
         .unwrap_err();
@@ -458,17 +497,18 @@ async fn real_assemble_rotates_a_moving_layer_and_rejects_out_of_bounds_window()
     let out = dir.path().join("rotated.mp4");
     clip(&primary, "color=red:s=64x64:r=24", None, "1");
     clip(&motion, "color=blue:s=48x24:r=12", None, "1");
-    let m = MediaProcessorOptions::default().create().await.unwrap();
+    let m = mediacogs::MediaProcessor::system().await.unwrap();
     m.execute(
-        RenderVideo::new([primary.as_path()], &out)
-            .with_audio(VideoAudio::Silent)
-            .with_fps(24)
-            .with_layer(
-                Layer::video(&motion)
+        mediacogs::Video::from_iter([primary.as_path()])
+            .clip_audio(ClipAudio::Muted)
+            .fps(24)
+            .layer(
+                Layer::video(&motion, 0)
                     .rotate_degrees(90.)
-                    .at(Anchor::Center)
+                    .anchor(Anchor::Center)
                     .during(4..20),
-            ),
+            )
+            .mp4(&out),
     )
     .await
     .unwrap();
@@ -485,14 +525,15 @@ async fn real_assemble_rotates_a_moving_layer_and_rejects_out_of_bounds_window()
     let bad = dir.path().join("failed.mp4");
     let error = m
         .execute(
-            RenderVideo::new([primary.as_path()], &bad)
-                .with_audio(VideoAudio::Silent)
-                .with_fps(24)
-                .with_layer(Layer::video(&motion).during(20..25)),
+            mediacogs::Video::from_iter([primary.as_path()])
+                .clip_audio(ClipAudio::Muted)
+                .fps(24)
+                .layer(Layer::video(&motion, 0).during(20..25))
+                .mp4(&bad),
         )
         .await
         .unwrap_err();
-    assert_eq!(error.local_media().unwrap().input_index, Some(1));
+    assert_eq!(error.diagnostic().unwrap().input_index, Some(1));
     assert!(!bad.exists());
 }
 
@@ -507,16 +548,17 @@ async fn real_timed_layers_use_strict_half_open_ranges() {
     image::RgbaImage::from_pixel(16, 16, image::Rgba([255; 4]))
         .save(&mark)
         .unwrap();
-    let m = MediaProcessorOptions::default().create().await.unwrap();
+    let m = mediacogs::MediaProcessor::system().await.unwrap();
     m.execute(
-        RenderVideo::new([primary.as_path()], &out)
-            .with_audio(VideoAudio::Silent)
-            .with_layer(Layer::image(&mark).during(18..24))
-            .with_layer(
+        mediacogs::Video::from_iter([primary.as_path()])
+            .clip_audio(ClipAudio::Muted)
+            .layer(Layer::image(&mark).during(18..24))
+            .layer(
                 Layer::image(&mark)
-                    .with_blend(Blend::Normal)
-                    .at(Anchor::BottomRight),
-            ),
+                    .blend(Blend::Normal)
+                    .anchor(Anchor::BottomRight),
+            )
+            .mp4(&out),
     )
     .await
     .unwrap();
@@ -533,43 +575,47 @@ async fn real_timed_layers_use_strict_half_open_ranges() {
     let bad = dir.path().join("failed.mp4");
     let err = m
         .execute(
-            RenderVideo::new([primary.as_path()], &bad)
-                .with_audio(VideoAudio::Silent)
-                .with_layer(Layer::image(&mark).with_blend(Blend::Normal).during(18..99)),
+            mediacogs::Video::from_iter([primary.as_path()])
+                .clip_audio(ClipAudio::Muted)
+                .layer(Layer::image(&mark).blend(Blend::Normal).during(18..99))
+                .mp4(&bad),
         )
         .await
         .unwrap_err();
-    assert_eq!(err.local_media().unwrap().input_index, Some(1));
+    assert_eq!(err.diagnostic().unwrap().input_index, Some(1));
     let err = m
         .execute(
-            RenderVideo::new([primary.as_path()], &bad)
-                .with_timing(ClipTiming::Duration)
-                .with_layer(Layer::image(&mark).during(18..99)),
+            mediacogs::Video::from_iter([primary.as_path()])
+                .timing(ClipTiming::Duration)
+                .layer(Layer::image(&mark).during(18..99))
+                .mp4(&bad),
         )
         .await
         .unwrap_err();
-    assert_eq!(err.local_media().unwrap().input_index, Some(1));
+    assert_eq!(err.diagnostic().unwrap().input_index, Some(1));
     assert!(!bad.exists());
 }
 
 #[cfg(unix)]
 async fn recording_processor(dir: &Path) -> mediacogs::MediaProcessor {
     use std::os::unix::fs::PermissionsExt;
-    let traced = dir.join("traced-ffmpeg");
-    std::fs::write(
-        &traced,
-        r#"#!/bin/sh
+    let wrap = |name: &str| {
+        let traced = dir.join(format!("traced-{name}"));
+        std::fs::write(
+            &traced,
+            format!(
+                r#"#!/bin/sh
 set -eu
-{ printf '\nffmpeg\n'; printf '%s\n' "$@"; } >> "${0%/*}/ffmpeg-commands"
-exec ffmpeg "$@"
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&traced, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let ffprobe = String::from_utf8(tool("sh", &["-c", "command -v ffprobe"])).unwrap();
-    MediaProcessorOptions::default()
-        .with_tools(traced, ffprobe.trim())
-        .create()
+{{ printf '\n{name}\n'; printf '%s\n' "$@"; }} >> "${{0%/*}}/{name}-commands"
+exec {name} "$@"
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&traced, std::fs::Permissions::from_mode(0o755)).unwrap();
+        traced
+    };
+    mediacogs::MediaProcessor::with_tools(wrap("ffmpeg"), wrap("ffprobe"))
         .await
         .unwrap()
 }
@@ -588,16 +634,21 @@ async fn real_composition_decodes_still_once_and_blends_only_the_visible_rectang
         .unwrap();
     let m = recording_processor(dir.path()).await;
     m.execute(
-        RenderVideo::new([primary.as_path()], &out)
-            .with_timing(ClipTiming::Duration)
-            .with_layer(Layer::image(&mark).with_opacity(0.))
-            .with_layer(
+        mediacogs::Video::from_iter([primary.as_path()])
+            .timing(ClipTiming::Duration)
+            .layer(Layer::image(&mark).opacity(0.))
+            .layer(
                 Layer::image(&mark)
                     .offset(-5, 9)
-                    .with_blend(Blend::Screen)
+                    .blend(Blend::Screen)
                     .during(12..21),
             )
-            .with_layer(Layer::image(&mark).at(Anchor::BottomRight).during(19..22)),
+            .layer(
+                Layer::image(&mark)
+                    .anchor(Anchor::BottomRight)
+                    .during(19..22),
+            )
+            .mp4(&out),
     )
     .await
     .unwrap();
@@ -634,19 +685,20 @@ async fn real_invisible_layers_preserve_picture_and_still_validate_inputs() {
     image::RgbaImage::from_pixel(16, 16, image::Rgba([255; 4]))
         .save(&mark)
         .unwrap();
-    let m = MediaProcessorOptions::default().create().await.unwrap();
-    m.execute(RenderVideo::new([primary.as_path()], &clean).with_timing(ClipTiming::Duration))
-        .await
-        .unwrap();
+    let m = mediacogs::MediaProcessor::system().await.unwrap();
     m.execute(
-        RenderVideo::new([primary.as_path()], &composed)
-            .with_timing(ClipTiming::Duration)
-            .with_layer(Layer::image(&mark).with_opacity(0.))
-            .with_layer(
-                Layer::image(&mark)
-                    .offset(100, 100)
-                    .with_blend(Blend::Screen),
-            ),
+        mediacogs::Video::from_iter([primary.as_path()])
+            .timing(ClipTiming::Duration)
+            .mp4(&clean),
+    )
+    .await
+    .unwrap();
+    m.execute(
+        mediacogs::Video::from_iter([primary.as_path()])
+            .timing(ClipTiming::Duration)
+            .layer(Layer::image(&mark).opacity(0.))
+            .layer(Layer::image(&mark).offset(100, 100).blend(Blend::Screen))
+            .mp4(&composed),
     )
     .await
     .unwrap();
@@ -655,15 +707,18 @@ async fn real_invisible_layers_preserve_picture_and_still_validate_inputs() {
     let assemble_clean = dir.path().join("assemble-clean.mp4");
     let assemble_out = dir.path().join("assemble-out.mp4");
     m.execute(
-        RenderVideo::new([primary.as_path()], &assemble_clean).with_audio(VideoAudio::Silent),
+        mediacogs::Video::from_iter([primary.as_path()])
+            .clip_audio(ClipAudio::Muted)
+            .mp4(&assemble_clean),
     )
     .await
     .unwrap();
     m.execute(
-        RenderVideo::new([primary.as_path()], &assemble_out)
-            .with_audio(VideoAudio::Silent)
-            .with_layer(Layer::image(&mark).with_opacity(0.))
-            .with_layer(Layer::image(&mark).offset(100, 100)),
+        mediacogs::Video::from_iter([primary.as_path()])
+            .clip_audio(ClipAudio::Muted)
+            .layer(Layer::image(&mark).opacity(0.))
+            .layer(Layer::image(&mark).offset(100, 100))
+            .mp4(&assemble_out),
     )
     .await
     .unwrap();
@@ -673,13 +728,14 @@ async fn real_invisible_layers_preserve_picture_and_still_validate_inputs() {
     let bad = dir.path().join("failed.mp4");
     let err = m
         .execute(
-            RenderVideo::new([primary.as_path()], &bad)
-                .with_timing(ClipTiming::Duration)
-                .with_layer(Layer::image(&missing).with_opacity(0.)),
+            mediacogs::Video::from_iter([primary.as_path()])
+                .timing(ClipTiming::Duration)
+                .layer(Layer::image(&missing).opacity(0.))
+                .mp4(&bad),
         )
         .await
         .unwrap_err();
-    assert_eq!(err.local_media().unwrap().input_index, Some(1));
+    assert_eq!(err.diagnostic().unwrap().input_index, Some(1));
     assert!(!bad.exists());
 }
 
@@ -715,10 +771,11 @@ async fn real_capped_assembly_bounds_preflight_and_omits_unused_clips() {
         .unwrap();
     let m = recording_processor(dir.path()).await;
     m.execute(
-        RenderVideo::new([first.as_path(), second.as_path(), unused.as_path()], &out)
-            .with_max_seconds(1)
-            .with_audio(VideoAudio::Replace(&soundtrack))
-            .with_layer(Layer::image(&mark).with_blend(Blend::Screen)),
+        mediacogs::Video::from_iter([first.as_path(), second.as_path(), unused.as_path()])
+            .limit(std::time::Duration::from_secs(1))
+            .clip_audio(ClipAudio::Replace(&soundtrack))
+            .layer(Layer::image(&mark).blend(Blend::Screen))
+            .mp4(&out),
     )
     .await
     .unwrap();
@@ -742,14 +799,15 @@ async fn real_capped_assembly_bounds_preflight_and_omits_unused_clips() {
     let missing = dir.path().join("missing.png");
     let err = m
         .execute(
-            RenderVideo::new([first.as_path(), second.as_path(), unused.as_path()], &bad)
-                .with_max_seconds(1)
-                .with_audio(VideoAudio::Replace(&soundtrack))
-                .with_layer(Layer::image(&missing).with_blend(Blend::Screen)),
+            mediacogs::Video::from_iter([first.as_path(), second.as_path(), unused.as_path()])
+                .limit(std::time::Duration::from_secs(1))
+                .clip_audio(ClipAudio::Replace(&soundtrack))
+                .layer(Layer::image(&missing).blend(Blend::Screen))
+                .mp4(&bad),
         )
         .await
         .unwrap_err();
-    assert_eq!(err.local_media().unwrap().input_index, Some(4));
+    assert_eq!(err.diagnostic().unwrap().input_index, Some(4));
     assert!(!bad.exists());
 }
 
@@ -758,23 +816,25 @@ async fn measured_text_boxes_and_procedural_layers_share_bounds_and_preserve_alp
     let image = ImageProcessor::new();
     let title = "नई दिल्ली • New Delhi";
     let layout = TextBox::tight()
-        .with_font_size(28)
-        .with_padding(10, 8)
-        .with_outline([0, 0, 0, 255], 2)
-        .with_shadow([0, 0, 0, 180], (2, 4), 2);
+        .font_size(28)
+        .padding(10, 8)
+        .outline([0, 0, 0, 255], 2)
+        .shadow([0, 0, 0, 180], (2, 4), 2);
     let measured = image
-        .execute(MeasureText::new(layout, title))
+        .execute(Text::new(title, layout).measure())
         .await
         .unwrap();
     let rendered = render_text(title, layout).await;
     let png = image::load_from_memory(&rendered).unwrap();
-    assert_eq!(measured, Canvas::exact(png.width(), png.height()));
+    assert_eq!(measured, Canvas::new(png.width(), png.height()));
     let mut panel = Vec::new();
     image
         .execute(
-            RenderImage::blank(measured, &mut panel)
-                .with_layer(Layer::color([10, 30, 50, 170]).with_radius(8))
-                .with_layer(Layer::text(layout, title)),
+            mediacogs::Image::blank(measured)
+                .layer(Layer::color([10, 30, 50, 170]).radius(8))
+                .layer(Layer::text(title, layout))
+                .png()
+                .to_buffer(&mut panel),
         )
         .await
         .unwrap();
@@ -784,9 +844,14 @@ async fn measured_text_boxes_and_procedural_layers_share_bounds_and_preserve_alp
     assert!(pixels.pixels().any(|p| p[3] == 255));
     image
         .execute(
-            RenderImage::blank(Canvas::exact(3, 3), &mut panel).with_layer(Layer::gradient(
-                Gradient::linear([255, 0, 0, 0], [0, 0, 255, 255], 0.),
-            )),
+            mediacogs::Image::blank(Canvas::new(3, 3))
+                .layer(Layer::gradient(Gradient::linear(
+                    [255, 0, 0, 0],
+                    [0, 0, 255, 255],
+                    0.,
+                )))
+                .png()
+                .to_buffer(&mut panel),
         )
         .await
         .unwrap();
@@ -795,9 +860,13 @@ async fn measured_text_boxes_and_procedural_layers_share_bounds_and_preserve_alp
     assert_eq!(pixels[(2, 1)].0, [0, 0, 255, 255]);
     image
         .execute(
-            RenderImage::blank(Canvas::exact(3, 3), &mut panel).with_layer(Layer::gradient(
-                Gradient::radial([1, 2, 3, 255], [4, 5, 6, 255]),
-            )),
+            mediacogs::Image::blank(Canvas::new(3, 3))
+                .layer(Layer::gradient(Gradient::radial(
+                    [1, 2, 3, 255],
+                    [4, 5, 6, 255],
+                )))
+                .png()
+                .to_buffer(&mut panel),
         )
         .await
         .unwrap();
@@ -808,13 +877,18 @@ async fn measured_text_boxes_and_procedural_layers_share_bounds_and_preserve_alp
     for layer in [
         Layer::color([0; 4]).during(0..2),
         Layer::gradient(Gradient::linear([0; 4], [1; 4], f32::NAN)),
-        Layer::color([0; 4]).with_radius(2),
+        Layer::color([0; 4]).radius(2),
     ] {
         let error = image
-            .execute(RenderImage::blank(Canvas::exact(3, 3), &mut panel).with_layer(layer))
+            .execute(
+                mediacogs::Image::blank(Canvas::new(3, 3))
+                    .layer(layer)
+                    .png()
+                    .to_buffer(&mut panel),
+            )
             .await
             .unwrap_err();
-        assert_eq!(error.local_media().unwrap().input_index, Some(1));
+        assert_eq!(error.diagnostic().unwrap().input_index, Some(1));
         assert_eq!(panel, original);
     }
 }
@@ -822,22 +896,22 @@ async fn measured_text_boxes_and_procedural_layers_share_bounds_and_preserve_alp
 async fn fixed_text_distinguishes_alignment_placement_and_overflow() {
     let image = ImageProcessor::new();
     let layout = TextBox::fixed(180, 44)
-        .with_font_size(68)
-        .with_alignment(Anchor::BottomRight);
+        .font_size(68)
+        .align(Anchor::BottomRight);
     assert!(
         image
-            .execute(MeasureText::new(layout, "Delhi"))
+            .execute(Text::new("Delhi", layout).measure())
             .await
             .is_err()
     );
     for overflow in [TextOverflow::Shrink { min_size: 12 }, TextOverflow::Clip] {
-        let style = layout.with_overflow(overflow);
+        let style = layout.overflow(overflow);
         assert_eq!(
             image
-                .execute(MeasureText::new(style, "Delhi"))
+                .execute(Text::new("Delhi", style).measure())
                 .await
                 .unwrap(),
-            Canvas::exact(180, 44)
+            Canvas::new(180, 44)
         );
         let pixels = image::load_from_memory(&render_text("Delhi", style).await)
             .unwrap()
@@ -846,13 +920,15 @@ async fn fixed_text_distinguishes_alignment_placement_and_overflow() {
         assert_eq!(pixels.dimensions(), (180, 44));
     }
     let mut out = Vec::new();
-    let relative = TextBox::fixed(Size::percent_of_width(50.), Size::percent_of_height(50.))
-        .with_alignment(Anchor::BottomRight)
-        .with_font_size(Size::percent_of_height(50.));
+    let relative = TextBox::fixed(Size::width_percent(50.), Size::height_percent(50.))
+        .align(Anchor::BottomRight)
+        .font_size(Size::height_percent(50.));
     image
         .execute(
-            RenderImage::blank(Canvas::exact(200, 100), &mut out)
-                .with_layer(Layer::text(relative, "A").at(Anchor::BottomLeft)),
+            mediacogs::Image::blank(Canvas::new(200, 100))
+                .layer(Layer::text("A", relative).anchor(Anchor::BottomLeft))
+                .png()
+                .to_buffer(&mut out),
         )
         .await
         .unwrap();
@@ -885,24 +961,27 @@ async fn real_mixed_clips_dissolve_at_both_boundaries_and_preserve_embedded_audi
         Some("sine=f=440:r=48000"),
         "1",
     );
-    let m = MediaProcessorOptions::default().create().await.unwrap();
+    let m = mediacogs::MediaProcessor::system().await.unwrap();
     let out = path("mixed.mp4");
     m.execute(
-        RenderVideo::new(
-            [
-                Clip::image(&first, 18),
-                Clip::video(&green),
-                Clip::image(&bytes, 12),
-            ],
-            &out,
-        )
-        .with_transition_after(0, Transition::dissolve(6))
-        .with_transition_after(1, Transition::dissolve(6))
-        .with_layer(
-            Layer::color([255; 4])
-                .with_fit(Fit::cover(8, 8))
-                .during(10..22),
-        ),
+        mediacogs::Video::new()
+            .append(mediacogs::video::Clip::Still(mediacogs::video::Still::new(
+                &first, 18,
+            )))
+            .join(
+                Transition::dissolve(6),
+                mediacogs::video::Clip::Video(mediacogs::video::VideoClip::new(&green)),
+            )
+            .join(
+                Transition::dissolve(6),
+                mediacogs::video::Clip::Still(mediacogs::video::Still::new(&bytes, 12)),
+            )
+            .layer(
+                Layer::color([255; 4])
+                    .sizing(mediacogs::layer::Sizing::Fit(Fit::cover(8, 8)))
+                    .during(10..22),
+            )
+            .mp4(&out),
     )
     .await
     .unwrap();
@@ -946,15 +1025,13 @@ async fn real_mixed_clips_dissolve_at_both_boundaries_and_preserve_embedded_audi
     assert!(level(13) < level(16) && level(31) > level(34));
     let slides = path("slides.mp4");
     m.execute(
-        RenderVideo::new(
-            [
-                Clip::image(&first, 1),
-                Clip::image(&bytes, 3),
-                Clip::image(&first, 5),
-            ],
-            &slides,
-        )
-        .with_fps(30),
+        mediacogs::Video::from_iter([
+            mediacogs::video::Clip::Still(mediacogs::video::Still::new(&first, 1)),
+            mediacogs::video::Clip::Still(mediacogs::video::Still::new(&bytes, 3)),
+            mediacogs::video::Clip::Still(mediacogs::video::Still::new(&first, 5)),
+        ])
+        .fps(30)
+        .mp4(&slides),
     )
     .await
     .unwrap();
@@ -965,13 +1042,22 @@ async fn real_mixed_clips_dissolve_at_both_boundaries_and_preserve_embedded_audi
     }
     let failed = path("invalid.mp4");
     for invalid in [
-        Clip::image(&bytes, 0),
-        Clip::video(&green).with_pan_zoom(Rect::new(0, 0, 0, 64), Rect::new(0, 0, 64, 64)),
+        mediacogs::video::Clip::Still(mediacogs::video::Still::new(&bytes, 0)),
+        mediacogs::video::Clip::Video(
+            mediacogs::video::VideoClip::new(&green)
+                .pan_zoom(Rect::new(0, 0, 0, 64), Rect::new(0, 0, 64, 64)),
+        ),
     ] {
-        let request = RenderVideo::new([Clip::image(&first, 30), invalid], &failed);
-        for request in [request.clone().with_max_seconds(1), request] {
-            let error = m.execute(request).await.unwrap_err();
-            assert_eq!(error.local_media().unwrap().input_index, Some(1));
+        let request = mediacogs::Video::from_iter([
+            mediacogs::video::Clip::Still(mediacogs::video::Still::new(&first, 30)),
+            invalid,
+        ]);
+        for request in [
+            request.clone().limit(std::time::Duration::from_secs(1)),
+            request,
+        ] {
+            let error = m.execute(request.mp4(&failed)).await.unwrap_err();
+            assert_eq!(error.diagnostic().unwrap().input_index, Some(1));
             assert!(!failed.exists());
         }
     }
@@ -995,22 +1081,23 @@ async fn real_video_radius_full_canvas_and_silent_policy() {
         Some("sine=f=800:r=48000"),
         "1",
     );
-    let m = MediaProcessorOptions::default().create().await.unwrap();
+    let m = mediacogs::MediaProcessor::system().await.unwrap();
     m.execute(
-        RenderVideo::new([&primary], &result)
-            .with_audio(VideoAudio::Silent)
-            .with_layer(
-                Layer::video(&moving)
-                    .with_framing(Framing::Cover)
-                    .with_radius(20),
-            ),
+        mediacogs::Video::from_iter([&primary])
+            .clip_audio(ClipAudio::Muted)
+            .layer(
+                Layer::video(&moving, 0)
+                    .sizing(mediacogs::layer::Sizing::Parent(Framing::Cover))
+                    .radius(20),
+            )
+            .mp4(&result),
     )
     .await
     .unwrap();
     let rgb = frames(&result);
     assert!(rgb[0] < 10 && rgb[(64 * 32 + 32) * 3] > 245);
     assert!(
-        m.execute(mediacogs::ProbeMedia::new(&result))
+        m.execute(mediacogs::inspect::ProbeMedia::new(&result))
             .await
             .unwrap()
             .audio()
@@ -1044,29 +1131,30 @@ async fn real_fractional_samples_per_frame_and_independent_soundtrack() {
             music.to_str().unwrap(),
         ],
     );
-    let m = MediaProcessorOptions::default().create().await.unwrap();
+    let m = mediacogs::MediaProcessor::system().await.unwrap();
     // Each half-second clip rounds to 15 frames at 29 fps. The 28-frame
     // result ends at round(28 * 48000 / 29), independent of the two cuts.
     let total = (28 * 48_000 + 14) / 29;
     let score = |end| {
-        AudioMix::new([
-            AudioClip::new(&music).with_trim(AudioTime::Samples(0)..AudioTime::Samples(end))
+        AudioMix::from_iter([
+            AudioClip::new(&music).trim(AudioTime::Samples(0)..AudioTime::Samples(end))
         ])
     };
     let bad = score(total + 1);
     let good = score(total);
-    let request = |output, mix| {
-        RenderVideo::new([&source, &source], output)
-            .with_fps(29)
-            .with_timing(ClipTiming::Duration)
-            .with_transition_after(0, Transition::dissolve(2))
-            .with_audio(VideoAudio::Replace(&music))
-            .with_audio_mix(mix)
+    let plan = |mix| {
+        mediacogs::Video::new()
+            .append(&source)
+            .join(Transition::dissolve(2), &source)
+            .fps(29)
+            .timing(ClipTiming::Duration)
+            .clip_audio(ClipAudio::Replace(&music))
+            .soundtrack(mix)
     };
-    let err = m.execute(request(&invalid, &bad)).await.unwrap_err();
-    assert_eq!(err.local_media().unwrap().input_index, Some(3));
+    let err = m.execute(plan(&bad).mp4(&invalid)).await.unwrap_err();
+    assert_eq!(err.diagnostic().unwrap().input_index, Some(3));
     assert!(!invalid.exists());
-    m.execute(request(&result, &good)).await.unwrap();
+    m.execute(plan(&good).mp4(&result)).await.unwrap();
     assert_eq!(frames(&result).len(), 28 * 64 * 64 * 3);
     let raw = tool(
         "ffmpeg",
@@ -1111,18 +1199,24 @@ async fn real_single_frame_clips_survive_straight_cuts_without_preflight() {
     image::RgbImage::from_pixel(64, 64, image::Rgb([255u8, 0, 0]))
         .save(&png)
         .unwrap();
-    let m = MediaProcessorOptions::default().create().await.unwrap();
-    m.execute(RenderVideo::new([Clip::image(&png, 1)], &single))
-        .await
-        .unwrap();
+    let m = mediacogs::MediaProcessor::system().await.unwrap();
     m.execute(
-        RenderVideo::new([&single, &single, &single], &assembled)
-            .with_layer(Layer::color([255; 4]).with_fit(Fit::cover(8, 8))),
+        mediacogs::Video::from_iter([mediacogs::video::Clip::Still(mediacogs::video::Still::new(
+            &png, 1,
+        ))])
+        .mp4(&single),
+    )
+    .await
+    .unwrap();
+    m.execute(
+        mediacogs::Video::from_iter([&single, &single, &single])
+            .layer(Layer::color([255; 4]).sizing(mediacogs::layer::Sizing::Fit(Fit::cover(8, 8))))
+            .mp4(&assembled),
     )
     .await
     .unwrap();
     let metadata = m
-        .execute(mediacogs::MeasurePictureTiming::new(&assembled))
+        .execute(mediacogs::inspect::MeasurePictureTiming::new(&assembled))
         .await
         .unwrap();
     assert_eq!(frames(&assembled).len(), 3 * 64 * 64 * 3);
@@ -1160,34 +1254,31 @@ async fn custom_face_supplies_only_unspecified_weight_and_style() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("custom.ttf");
     std::fs::write(&file, &font).unwrap();
-    let layout = TextBox::tight().with_font(Font::bytes(&font));
-    let expected = render_text(
-        "Delhi",
-        layout.with_weight(700).with_font_style(FontStyle::Italic),
-    )
-    .await;
+    let layout = TextBox::tight().font(Font::bytes(&font));
+    let expected = render_text("Delhi", layout.weight(700).font_style(FontStyle::Italic)).await;
     for style in [
         layout,
-        layout.with_font(Font::file(&file)),
-        layout.with_weight(700),
-        layout.with_font_style(FontStyle::Italic),
+        layout.font(Font::file(&file)),
+        layout.weight(700),
+        layout.font_style(FontStyle::Italic),
     ] {
         assert_eq!(render_text("Delhi", style).await, expected);
     }
     for style in [
-        layout.with_weight(400),
-        layout.with_font_style(FontStyle::Normal),
-        layout.with_weight(0),
+        layout.weight(400),
+        layout.font_style(FontStyle::Normal),
+        layout.weight(0),
     ] {
         let mut out = vec![42];
         let error = ImageProcessor::new()
-            .execute(RenderText::new(style, "Delhi", &mut out))
+            .execute(
+                mediacogs::Text::new("Delhi", style)
+                    .png()
+                    .to_buffer(&mut out),
+            )
             .await
             .unwrap_err();
-        assert_eq!(
-            error.local_media().unwrap().issue,
-            LocalIssue::InvalidRequest
-        );
+        assert_eq!(error.diagnostic().unwrap().issue, Issue::InvalidRequest);
         assert_eq!(out, [42]);
     }
 }
@@ -1196,19 +1287,24 @@ async fn custom_face_supplies_only_unspecified_weight_and_style() {
 async fn measured_wide_text_is_reusable_on_a_blank_or_fitted_still() {
     let images = ImageProcessor::new();
     for (width, height) in [(4200, 80), (80, 8192), (8192, 80)] {
-        let layout = TextBox::fixed(width, height).with_font_size(20);
+        let layout = TextBox::fixed(width, height).font_size(20);
         let canvas = images
-            .execute(MeasureText::new(layout, "Delhi"))
+            .execute(Text::new("Delhi", layout).measure())
             .await
             .unwrap();
-        assert_eq!(canvas, Canvas::exact(width, height));
+        assert_eq!(canvas, Canvas::new(width, height));
         let title = render_text("Delhi", layout).await;
         let mut output = Vec::new();
         images
             .execute(
-                RenderImage::blank(canvas, &mut output)
-                    .with_layer(Layer::color([10, 20, 30, 255]).with_fit(Fit::cover(width, height)))
-                    .with_layer(Layer::text(layout, "Delhi")),
+                mediacogs::Image::blank(canvas)
+                    .layer(
+                        Layer::color([10, 20, 30, 255])
+                            .sizing(mediacogs::layer::Sizing::Fit(Fit::cover(width, height))),
+                    )
+                    .layer(Layer::text("Delhi", layout))
+                    .png()
+                    .to_buffer(&mut output),
             )
             .await
             .unwrap();
@@ -1217,31 +1313,43 @@ async fn measured_wide_text_is_reusable_on_a_blank_or_fitted_still() {
         assert_eq!(pixels[(width - 1, height - 1)].0, [10, 20, 30, 255]);
         assert!(pixels.pixels().any(|p| p[0] > 200));
         images
-            .execute(RenderImage::new(&title, &mut output).with_fit(Fit::contain(width, height)))
+            .execute(
+                mediacogs::Image::open(&title)
+                    .fit(Fit::contain(width, height))
+                    .png()
+                    .to_buffer(&mut output),
+            )
             .await
             .unwrap();
         assert_eq!(output, title);
-        let relative = TextBox::fixed(
-            Size::percent_of_width(100.0),
-            Size::percent_of_height(100.0),
-        )
-        .with_font_size(20);
+        let relative =
+            TextBox::fixed(Size::width_percent(100.0), Size::height_percent(100.0)).font_size(20);
         images
             .execute(
-                RenderImage::blank(canvas, &mut output)
-                    .with_layer(Layer::image(&title).with_width(Size::percent_of_width(100.0)))
-                    .with_layer(Layer::text(relative, "Delhi")),
+                mediacogs::Image::blank(canvas)
+                    .layer(
+                        Layer::image(&title)
+                            .sizing(mediacogs::layer::Sizing::Width(Size::width_percent(100.0))),
+                    )
+                    .layer(Layer::text("Delhi", relative))
+                    .png()
+                    .to_buffer(&mut output),
             )
             .await
             .unwrap();
     }
     // The outer dimensions fit, but the effects buffer exceeds the allocation budget.
-    let padded = TextBox::tight().with_padding(3900, 3900);
+    let padded = TextBox::tight().padding(3900, 3900);
     let mut out = vec![7];
-    assert!(images.execute(MeasureText::new(padded, "A")).await.is_err());
     assert!(
         images
-            .execute(RenderText::new(padded, "A", &mut out))
+            .execute(Text::new("A", padded).measure())
+            .await
+            .is_err()
+    );
+    assert!(
+        images
+            .execute(mediacogs::Text::new("A", padded).png().to_buffer(&mut out))
             .await
             .is_err()
     );
@@ -1250,13 +1358,17 @@ async fn measured_wide_text_is_reusable_on_a_blank_or_fitted_still() {
         let mut out = vec![7];
         assert!(
             images
-                .execute(MeasureText::new(TextBox::fixed(width, 80), "Delhi"))
+                .execute(Text::new("Delhi", TextBox::fixed(width, 80)).measure())
                 .await
                 .is_err()
         );
         assert!(
             images
-                .execute(RenderImage::blank(Canvas::exact(width, 80), &mut out))
+                .execute(
+                    mediacogs::Image::blank(Canvas::new(width, 80))
+                        .png()
+                        .to_buffer(&mut out)
+                )
                 .await
                 .is_err()
         );
@@ -1267,7 +1379,7 @@ async fn measured_wide_text_is_reusable_on_a_blank_or_fitted_still() {
 #[tokio::test]
 #[ignore = "requires local FFmpeg and ffprobe"]
 async fn real_unmixed_replacement_keeps_its_sample_rate_and_layout() {
-    use mediacogs::ProbeMedia;
+    use mediacogs::inspect::ProbeMedia;
     let dir = tempfile::tempdir().unwrap();
     let primary = dir.path().join("picture.mp4");
     clip(
@@ -1276,7 +1388,7 @@ async fn real_unmixed_replacement_keeps_its_sample_rate_and_layout() {
         Some("sine=f=880:r=48000"),
         "1",
     );
-    let media = MediaProcessorOptions::default().create().await.unwrap();
+    let media = mediacogs::MediaProcessor::system().await.unwrap();
     for (name, layout, channels, duration) in
         [("surround", "5.1", 6, "0.5"), ("mono", "mono", 1, "2")]
     {
@@ -1296,7 +1408,11 @@ async fn real_unmixed_replacement_keeps_its_sample_rate_and_layout() {
             ],
         );
         media
-            .execute(RenderVideo::new([&primary], &output).with_audio(VideoAudio::Replace(&audio)))
+            .execute(
+                mediacogs::Video::from_iter([&primary])
+                    .clip_audio(ClipAudio::Replace(&audio))
+                    .mp4(&output),
+            )
             .await
             .unwrap();
         let info = media.execute(ProbeMedia::new(&output)).await.unwrap();
@@ -1317,10 +1433,11 @@ async fn real_unmixed_replacement_keeps_its_sample_rate_and_layout() {
             let mix = dir.path().join("mixed.mp4");
             media
                 .execute(
-                    RenderVideo::new([&primary], &mix)
-                        .with_audio(VideoAudio::Replace(&audio))
-                        .with_audio_mix(&AudioMix::new([AudioClip::new(&audio)
-                            .with_trim(AudioTime::Samples(0)..AudioTime::Samples(12000))])),
+                    mediacogs::Video::from_iter([&primary])
+                        .clip_audio(ClipAudio::Replace(&audio))
+                        .soundtrack(&AudioMix::from_iter([AudioClip::new(&audio)
+                            .trim(AudioTime::Samples(0)..AudioTime::Samples(12000))]))
+                        .mp4(&mix),
                 )
                 .await
                 .unwrap();
@@ -1337,7 +1454,7 @@ async fn real_unmixed_replacement_keeps_its_sample_rate_and_layout() {
 #[tokio::test]
 #[ignore = "requires local FFmpeg and ffprobe"]
 async fn real_cap_excludes_missing_inputs_with_either_clock_and_a_final_fade() {
-    use mediacogs::Effect;
+    use mediacogs::video::Effect;
     let dir = tempfile::tempdir().unwrap();
     let primary = dir.path().join("primary.mp4");
     clip(
@@ -1347,20 +1464,21 @@ async fn real_cap_excludes_missing_inputs_with_either_clock_and_a_final_fade() {
         "2",
     );
     let missing = dir.path().join("omitted.mp4");
-    let media = MediaProcessorOptions::default().create().await.unwrap();
+    let media = mediacogs::MediaProcessor::system().await.unwrap();
     for timing in [ClipTiming::Duration, ClipTiming::Decoded] {
         let output = dir.path().join(format!("{timing:?}.mp4"));
         let clips = [
-            Clip::video(&primary),
-            Clip::video(&missing),
-            Clip::image(&missing, 8),
+            mediacogs::video::Clip::Video(mediacogs::video::VideoClip::new(&primary)),
+            mediacogs::video::Clip::Video(mediacogs::video::VideoClip::new(&missing)),
+            mediacogs::video::Clip::Still(mediacogs::video::Still::new(&missing, 8)),
         ];
         media
             .execute(
-                RenderVideo::new(clips.clone(), &output)
-                    .with_timing(timing)
-                    .with_max_seconds(1)
-                    .with_effect(Effect::FadeOut { frames: 3 }),
+                mediacogs::Video::from_iter(clips.clone())
+                    .timing(timing)
+                    .limit(std::time::Duration::from_secs(1))
+                    .effect(Effect::FadeOut { frames: 3 })
+                    .mp4(&output),
             )
             .await
             .unwrap();
@@ -1370,13 +1488,215 @@ async fn real_cap_excludes_missing_inputs_with_either_clock_and_a_final_fade() {
         let failed = dir.path().join("failed.mp4");
         let error = media
             .execute(
-                RenderVideo::new(clips, &failed)
-                    .with_timing(timing)
-                    .with_max_seconds(3),
+                mediacogs::Video::from_iter(clips)
+                    .timing(timing)
+                    .limit(std::time::Duration::from_secs(3))
+                    .mp4(&failed),
             )
             .await
             .unwrap_err();
-        assert_eq!(error.local_media().unwrap().input_index, Some(1));
+        assert_eq!(error.diagnostic().unwrap().input_index, Some(1));
         assert!(!failed.exists());
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires local FFmpeg and ffprobe"]
+async fn combined_analysis_and_staged_verification_share_tool_passes() {
+    use mediacogs::inspect::*;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("source.mp4");
+    clip(
+        &src,
+        "testsrc2=s=96x64:r=24",
+        Some("sine=r=48000:f=440"),
+        "1",
+    );
+    let media = recording_processor(dir.path()).await;
+    let trace =
+        |tool: &str| std::fs::read_to_string(dir.path().join(format!("{tool}-commands"))).unwrap();
+    let initial = trace("ffmpeg").len();
+    let picture = media
+        .execute(
+            InspectVideo::new(&src)
+                .fps(24)
+                .scene_changes(0.01)
+                .black_frames(0.04, 2)
+                .frozen_frames(0.01, 2)
+                .motion(6),
+        )
+        .await
+        .unwrap();
+    let raw = trace("ffmpeg");
+    assert_eq!(raw[initial..].matches("scale=32:18").count(), 1);
+    assert_eq!(
+        picture.scene_changes.unwrap(),
+        media
+            .execute(DetectSceneChanges::new(&src, 24, 0.01))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        picture.black_frames.unwrap(),
+        media
+            .execute(DetectBlackFrames::new(&src, 24, 0.04, 2))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        picture.frozen_frames.unwrap(),
+        media
+            .execute(DetectFrozenFrames::new(&src, 24, 0.01, 2))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        picture.motion.unwrap(),
+        media
+            .execute(MeasureMotion::new(&src, 24, 6))
+            .await
+            .unwrap()
+    );
+
+    let initial = trace("ffmpeg").len();
+    let min = Duration::from_millis(20);
+    let audio = media
+        .execute(
+            InspectAudio::new(&src)
+                .silence(-45., min)
+                .waveform(10)
+                .loudness(),
+        )
+        .await
+        .unwrap();
+    let raw = trace("ffmpeg");
+    assert_eq!(
+        raw[initial..].matches("atrim=end_sample=14400001").count(),
+        1
+    );
+    assert_eq!(raw[initial..].matches("ebur128=").count(), 1);
+    assert_eq!(
+        audio.waveform.unwrap(),
+        media.execute(AudioWaveform::new(&src, 10)).await.unwrap()
+    );
+    assert_eq!(
+        audio.silence.unwrap(),
+        media
+            .execute(DetectSilence::new(&src, -45., min))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        audio.loudness.unwrap(),
+        media.execute(MeasureLoudness::new(&src)).await.unwrap()
+    );
+
+    let probe_start = trace("ffprobe").len();
+    let out = dir.path().join("capped.mp4");
+    let video = mediacogs::Video::new()
+        .append(&src)
+        .limit(Duration::from_millis(500));
+    media.execute(video.mp4(&out).silent()).await.unwrap();
+    let probes = trace("ffprobe");
+    assert_eq!(
+        probes[probe_start..]
+            .lines()
+            .filter(|arg| arg.contains("/.mediacogs-") && arg.ends_with("/result"))
+            .count(),
+        1
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires local FFmpeg and ffprobe"]
+async fn silent_delivery_validates_mix_controls_without_opening_sound_sources() {
+    use mediacogs::error::{ErrorKind, InputLocation, Publication};
+
+    let dir = tempfile::tempdir().unwrap();
+    let media = recording_processor(dir.path()).await;
+    let picture = dir.path().join("picture.png");
+    let sound = dir.path().join("missing.wav");
+    let out = dir.path().join("silent.mp4");
+    let commands = |tool: &str| std::fs::read(dir.path().join(format!("{tool}-commands"))).unwrap();
+    let before = [commands("ffmpeg"), commands("ffprobe")];
+    let bad = AudioMix::new().append(AudioClip::new(&sound).gain_db(f32::NAN));
+    let video = mediacogs::Video::new()
+        .append(mediacogs::video::Still::new(&picture, 2))
+        .soundtrack(&bad);
+    let failure = media.execute(video.mp4(&out).silent()).await.unwrap_err();
+    assert_eq!(failure.kind(), ErrorKind::Validation);
+    assert_eq!(failure.publication(), Publication::NotCommitted);
+    assert_eq!(
+        failure.diagnostic().unwrap().location,
+        Some(InputLocation::AudioClip(0))
+    );
+    assert_eq!([commands("ffmpeg"), commands("ffprobe")], before);
+    assert!(!out.exists());
+
+    ImageProcessor::new()
+        .execute(
+            mediacogs::Image::blank(Canvas::new(32, 32))
+                .png()
+                .to_file(&picture),
+        )
+        .await
+        .unwrap();
+    let sound_plan = AudioMix::new().append(AudioClip::new(&sound));
+    let video = mediacogs::Video::new()
+        .append(mediacogs::video::Still::new(&picture, 2))
+        .soundtrack(&sound_plan);
+    media.execute(video.mp4(&out).silent()).await.unwrap();
+    let report = media
+        .execute(mediacogs::inspect::ProbeMedia::new(&out))
+        .await
+        .unwrap();
+    assert!(report.audio().is_none());
+    assert!(
+        ![commands("ffmpeg"), commands("ffprobe")]
+            .concat()
+            .windows(b"missing.wav".len())
+            .any(|part| part == b"missing.wav")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires local FFmpeg and ffprobe"]
+async fn subtitle_structure_is_checked_before_media_is_opened() {
+    use mediacogs::{
+        Video,
+        error::{ErrorKind, InputLocation, Publication},
+        subtitle::{Cue, SubtitleTrack},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let media = recording_processor(dir.path()).await;
+    let path = dir.path().join("missing.mp4");
+    let dst = dir.path().join("out.mp4");
+    let traces = || {
+        ["ffmpeg-commands", "ffprobe-commands"]
+            .map(|tool| std::fs::read(dir.path().join(tool)).unwrap())
+    };
+    let before = traces();
+    let cues = [Cue::new(0..4, "First"), Cue::new(3..6, "Second")];
+    let burned = Video::new()
+        .append(&path)
+        .layer(Layer::subtitles(&cues, TextBox::tight()));
+    let selectable = Video::new()
+        .append(&path)
+        .subtitle_track(SubtitleTrack::new("eng", &[]));
+    for (video, location) in [
+        (burned, InputLocation::Cue { layer: 0, cue: 1 }),
+        (selectable, InputLocation::SubtitleTrack(0)),
+    ] {
+        let error = media.execute(video.mp4(&dst)).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Validation);
+        assert_eq!(error.publication(), Publication::NotCommitted);
+        assert_eq!(error.diagnostic().unwrap().location, Some(location));
+    }
+    assert_eq!(traces(), before);
+    assert!(!dst.exists());
 }

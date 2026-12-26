@@ -13,7 +13,15 @@ pub enum Preset {
     /// More compression work.
     Slow,
 }
-/// Explicit delivery profile. The filename does not choose the format.
+/// Explicit file delivery profile. The filename does not choose the format.
+///
+/// Use `Video::png_sequence` for a numbered image directory.
+///
+/// ```compile_fail
+/// use mediacogs::{Video, video::VideoEncoding};
+/// let video = Video::new();
+/// let request = video.file("frames", VideoEncoding::PngSequence);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum VideoEncoding {
@@ -47,8 +55,6 @@ pub enum VideoEncoding {
     Gif,
     /// Silent looping WebP with exact millisecond cadence.
     AnimatedWebP,
-    /// Silent numbered RGBA PNGs in a new directory.
-    PngSequence,
 }
 impl Default for VideoEncoding {
     fn default() -> Self {
@@ -62,10 +68,7 @@ impl VideoEncoding {
     pub(super) fn alpha(self) -> bool {
         matches!(
             self,
-            Self::Vp9 { alpha: true, .. }
-                | Self::ProRes { alpha: true }
-                | Self::PngSequence
-                | Self::AnimatedWebP
+            Self::Vp9 { alpha: true, .. } | Self::ProRes { alpha: true } | Self::AnimatedWebP
         )
     }
     fn profile(self) -> (&'static str, &'static str, &'static str, &'static str) {
@@ -86,57 +89,27 @@ impl VideoEncoding {
             ),
             Self::Gif => ("gif", "rgb8", "gif", ""),
             Self::AnimatedWebP => ("libwebp_anim", "yuva420p", "webp", ""),
-            Self::PngSequence => ("png", "rgba", "image2", ""),
         }
     }
-    pub(super) async fn validate(
-        self,
-        r: &impl Runner,
-        req: &RenderVideo<'_>,
-    ) -> Result<(), MediaError> {
-        let (encoder, _, mux, _) = self.profile();
+    fn validate(self, fps: u32) -> Result<(), MediaError> {
         match self {
             Self::H264 { crf, .. } | Self::H265 { crf, .. } if crf > 51 => {
                 return Err(invalid(OP, "CRF must fit 0 through 51"));
             }
             Self::Vp9 { crf, .. } if crf > 63 => return Err(invalid(OP, "VP9 CRF exceeds 63")),
-            Self::Gif if 100 % req.fps != 0 || req.fps > 50 => {
+            Self::Gif if 100 % fps != 0 || fps > 50 => {
                 return Err(invalid(
                     OP,
                     "GIF requires exact intervals of at least two centiseconds",
                 ));
             }
-            Self::AnimatedWebP if 1000 % req.fps != 0 => {
+            Self::AnimatedWebP if 1000 % fps != 0 => {
                 return Err(invalid(
                     OP,
                     "WebP requires whole millisecond frame intervals",
                 ));
             }
             _ => {}
-        }
-        if self.alpha()
-            && (!req.effects.is_empty()
-                || !req.transitions.is_empty()
-                || req.layers.iter().any(|l| l.blend != Blend::Normal))
-        {
-            return Err(invalid(
-                OP,
-                "transparent exports require straight cuts, normal blending and no final effects",
-            ));
-        }
-        if self.profile().3.is_empty()
-            && (!req.subtitles.is_empty()
-                || req.audio_mix.is_some()
-                || matches!(req.audio, VideoAudio::Replace(_)))
-        {
-            return Err(invalid(
-                OP,
-                "image formats do not support audio or selectable subtitles",
-            ));
-        }
-        if !matches!(self, Self::H264 { .. }) {
-            tools::check_list(r, OP, Tool::Ffmpeg, "-encoders", &[encoder]).await?;
-            tools::check_list(r, OP, Tool::Ffmpeg, "-muxers", &[mux]).await?;
         }
         Ok(())
     }
@@ -154,7 +127,7 @@ impl VideoEncoding {
         if audio && sound.is_empty() {
             return Err(invalid(
                 OP,
-                "choose VideoAudio::Silent for image-only output",
+                "silence the export before using an image format",
             ));
         }
         cmd.args(["-c:v", encoder, "-pix_fmt", pix, "-fps_mode", "passthrough"]);
@@ -185,24 +158,6 @@ impl VideoEncoding {
             Self::Gif | Self::AnimatedWebP => {
                 cmd.args(["-loop", "0"]);
             }
-            Self::PngSequence => {
-                let n = frames.ok_or_else(|| invalid(OP, "missing sequence duration"))?;
-                review::budget(OP, n, canvas)?;
-                cmd.current_dir(
-                    path.parent()
-                        .ok_or_else(|| invalid(OP, "missing staging parent"))?,
-                )
-                .args([
-                    "-an",
-                    "-start_number",
-                    "0",
-                    "-f",
-                    "image2",
-                    "result/%06d.png",
-                ]);
-                r.run(OP, LocalStage::Render, Tool::Ffmpeg, cmd, 0).await?;
-                return review::verify(OP, path, n, canvas).await;
-            }
         }
         if audio {
             cmd.args(["-map", "[soundtrack]", "-c:a", sound]);
@@ -215,10 +170,10 @@ impl VideoEncoding {
             } else {
                 MediaProfile::Video
             };
-            video::finish(r, OP, cmd, path, profile, mix).await?;
-            probe::verify_size(r, OP, path, canvas).await?;
+            let info = video::finish(r, OP, cmd, path, profile, mix).await?;
+            probe::verify_size(&info, OP, canvas)?;
             if let Some(n) = frames {
-                video::check_count(r, OP, path, n).await?
+                video::check_count(&info, OP, n)?
             }
             return Ok(());
         }
@@ -253,7 +208,7 @@ impl VideoEncoding {
             Self::ProRes { .. } => ("prores", "mov"),
             Self::Vp9 { .. } => ("vp9", "matroska,webm"),
             Self::Gif => ("gif", "gif"),
-            Self::AnimatedWebP | Self::PngSequence => {
+            Self::AnimatedWebP => {
                 return Err(invalid(OP, "expected a video stream"));
             }
         };
@@ -274,11 +229,8 @@ impl VideoEncoding {
             })
             || info.streams.len() != 1 + usize::from(audio) + subs
         {
-            return Err(LocalMediaDiagnostic::new(
-                LocalStage::Verification,
-                LocalIssue::InvalidMedia,
-            )
-            .error(OP, "unexpected export geometry, streams or codec"));
+            return Err(Diagnostic::new(Stage::Verification, Issue::InvalidMedia)
+                .error(OP, "unexpected export geometry, streams or codec"));
         }
         let mut cmd = tools::command(Tool::Ffmpeg);
         cmd.args(["-nostats", "-stats_period", "3600", "-progress", "pipe:1"]);
@@ -292,15 +244,15 @@ impl VideoEncoding {
         }
         cmd.args(["-fps_mode", "passthrough", "-f", "null", "-"]);
         let data = r
-            .run(OP, LocalStage::Verification, Tool::Ffmpeg, cmd, 16384)
+            .run(OP, Stage::Verification, Tool::Ffmpeg, cmd, 16384)
             .await?;
         let n = tools::progress_value(&data, OP, "frame=")?;
         if let Some(expected) = frames
             && n != expected
         {
-            return Err(LocalMediaDiagnostic::new(
-                LocalStage::Verification,
-                LocalIssue::FrameCountMismatch {
+            return Err(Diagnostic::new(
+                Stage::Verification,
+                Issue::FrameCountMismatch {
                     expected,
                     actual: n,
                 },
@@ -310,41 +262,152 @@ impl VideoEncoding {
         Ok(())
     }
 }
+impl VideoOutput<'_> {
+    /// Checks delivery restrictions before probing any source.
+    pub(super) async fn validate(
+        self,
+        r: &impl Runner,
+        request: &RenderVideo<'_>,
+    ) -> Result<(), MediaError> {
+        let plan = request.video;
+        if let Some(encoding) = self.encoding() {
+            encoding.validate(plan.fps)?;
+        }
+        if self.alpha()
+            && (!plan.effects.is_empty()
+                || plan.has_transitions()
+                || plan.layers.iter().any(|l| l.blend != Blend::Normal))
+        {
+            return Err(invalid(
+                OP,
+                "transparent exports require straight cuts, normal blending and no final effects",
+            ));
+        }
+        let (encoder, _, mux, sound) = self
+            .encoding()
+            .map_or(("png", "rgba", "image2", ""), VideoEncoding::profile);
+        if sound.is_empty()
+            && (!plan.subtitles.is_empty()
+                || request.soundtrack().is_some()
+                || matches!(request.primary_audio(), ClipAudio::Replace(_)))
+        {
+            return Err(invalid(
+                OP,
+                "image formats do not support audio or selectable subtitles",
+            ));
+        }
+        if !matches!(self.encoding(), Some(VideoEncoding::H264 { .. })) {
+            tools::check_list(r, OP, Tool::Ffmpeg, "-encoders", &[encoder]).await?;
+            tools::check_list(r, OP, Tool::Ffmpeg, "-muxers", &[mux]).await?;
+        }
+        Ok(())
+    }
+
+    /// Writes and verifies the selected file or PNG sequence inside staging.
+    pub(super) async fn finish(
+        self,
+        r: &impl Runner,
+        mut cmd: Command,
+        path: &Path,
+        canvas: Canvas,
+        clock: (Option<u64>, u32),
+        tracks: (bool, usize, Option<&AudioMix<'_>>),
+    ) -> Result<(), MediaError> {
+        if let Some(encoding) = self.encoding() {
+            return encoding.finish(r, cmd, path, canvas, clock, tracks).await;
+        }
+        if tracks.0 {
+            return Err(invalid(
+                OP,
+                "silence the export before using an image format",
+            ));
+        }
+        let frames = clock.0;
+        cmd.args([
+            "-c:v",
+            "png",
+            "-pix_fmt",
+            "rgba",
+            "-fps_mode",
+            "passthrough",
+        ]);
+        let n = frames.ok_or_else(|| invalid(OP, "missing sequence duration"))?;
+        review::budget(OP, n, canvas)?;
+        cmd.current_dir(
+            path.parent()
+                .ok_or_else(|| invalid(OP, "missing staging parent"))?,
+        )
+        .args([
+            "-an",
+            "-start_number",
+            "0",
+            "-f",
+            "image2",
+            "result/%06d.png",
+        ]);
+        r.run(OP, Stage::Render, Tool::Ffmpeg, cmd, 0).await?;
+        return review::verify(OP, path, n, canvas).await;
+    }
+}
+
 /// Input paths are generated internally. Never interpolate caller text in filter expressions.
+pub(super) fn validate_subtitle_tracks(tracks: &[SubtitleTrack<'_>]) -> Result<(), MediaError> {
+    if tracks.len() > 16 {
+        return Err(invalid(OP, "at most sixteen subtitle streams"));
+    }
+    for (index, track) in tracks.iter().enumerate() {
+        let location = crate::error::InputLocation::SubtitleTrack(index);
+        let language = track.language();
+        if language.len() != 3 || !language.bytes().all(|byte| byte.is_ascii_lowercase()) {
+            return Err(
+                invalid(OP, "expected a lowercase three-letter language").at_input(location)
+            );
+        }
+        SubtitleFormat::validate_cues(track.cues()).map_err(|cause| {
+            invalid(OP, "invalid selectable subtitle track")
+                .at_input(location)
+                .with_source(cause)
+        })?;
+    }
+    Ok(())
+}
+
 pub(super) async fn subtitles(
     cmd: &mut Command,
-    tracks: &[(&str, &[TimedCue])],
+    tracks: &[SubtitleTrack<'_>],
     path: &Path,
     clock: (u64, u32),
-    encoding: VideoEncoding,
+    encoding: Option<VideoEncoding>,
 ) -> Result<(), MediaError> {
     if tracks.is_empty() {
         return Ok(());
     }
-    if tracks.len() > 16 {
-        return Err(invalid(OP, "at most sixteen subtitle streams"));
-    }
     let first = cmd.get_args().filter(|v| *v == "-i").count();
-    for (i, (language, cues)) in tracks.iter().enumerate() {
-        if language.len() != 3
-            || !language.bytes().all(|x| x.is_ascii_lowercase())
-            || cues.last().is_none_or(|c| {
-                c.time.end.as_nanos() * clock.1 as u128 > clock.0 as u128 * 1_000_000_000
-            })
-        {
-            return Err(invalid(
+    for (i, track) in tracks.iter().enumerate() {
+        let locate =
+            |error: MediaError| error.at_input(crate::error::InputLocation::SubtitleTrack(i));
+        let cues = track.cues();
+        if cues.last().is_some_and(|cue| {
+            cue.time.end.as_nanos() * u128::from(clock.1) > u128::from(clock.0) * 1_000_000_000
+        }) {
+            return Err(locate(invalid(
                 OP,
-                "expected three-letter language and cues within picture",
-            ));
+                "selectable subtitle track exceeds the picture",
+            )));
         }
-        let srt = SubtitleFormat::Srt.encode(cues)?;
+        let srt = SubtitleFormat::Srt
+            .encode_validated(cues)
+            .map_err(|cause| {
+                locate(invalid(OP, "cannot encode selectable subtitle track")).with_source(cause)
+            })?;
         let file = path.with_file_name(format!("subtitle{i}.srt"));
         tokio::fs::write(&file, srt)
             .await
-            .map_err(|e| io_error(OP, LocalStage::Render, e))?;
-        tools::input(cmd, "srt", &file, OP)?;
+            .map_err(|e| locate(io_error(OP, Stage::Render, e)))?;
+        tools::input(cmd, "srt", &file, OP).map_err(locate)?;
     }
-    for (i, (lang, _)) in tracks.iter().enumerate() {
+    for (i, track) in tracks.iter().enumerate() {
+        let lang = track.language();
         cmd.args([
             "-map",
             &format!("{}:s:0", first + i),
@@ -354,7 +417,7 @@ pub(super) async fn subtitles(
     }
     cmd.args([
         "-c:s",
-        if matches!(encoding, VideoEncoding::Vp9 { .. }) {
+        if matches!(encoding, Some(VideoEncoding::Vp9 { .. })) {
             "webvtt"
         } else {
             "mov_text"
@@ -369,7 +432,7 @@ pub(super) async fn subtitles(
 async fn verify_webp(path: &Path, canvas: Canvas, count: u64, fps: u32) -> Result<(), MediaError> {
     use ::image::{AnimationDecoder, ImageDecoder, codecs::webp::WebPDecoder, metadata::LoopCount};
     let path = path.to_owned();
-    let valid = still_codec::blocking(OP, LocalStage::Verification, None, move || {
+    let valid = still_codec::blocking(OP, Stage::Verification, None, move || {
         let decoder = WebPDecoder::new(std::io::BufReader::new(std::fs::File::open(path)?))?;
         if decoder.dimensions() != (canvas.width, canvas.height) {
             return Ok(false);
@@ -397,10 +460,8 @@ async fn verify_webp(path: &Path, canvas: Canvas, count: u64, fps: u32) -> Resul
     })
     .await?;
     if !valid {
-        return Err(
-            LocalMediaDiagnostic::new(LocalStage::Verification, LocalIssue::InvalidMedia)
-                .error(OP, "unexpected WebP geometry, repeat count or frame delays"),
-        );
+        return Err(Diagnostic::new(Stage::Verification, Issue::InvalidMedia)
+            .error(OP, "unexpected WebP geometry, repeat count or frame delays"));
     }
     Ok(())
 }

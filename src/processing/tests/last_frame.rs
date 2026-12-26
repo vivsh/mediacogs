@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Canvas, Layer, RenderImage};
+use crate::{Canvas, Layer};
 
 #[cfg(unix)]
 /// Marks a mock executable containing only test-controlled shell commands.
@@ -89,10 +89,10 @@ dd if=/dev/zero bs=18000 count=1 2>/dev/null | tr '\000' x >&2"#,
     let mut command = Command::new("ffmpeg");
     command.arg(dir.path());
     let err = c
-        .run("verify", LocalStage::Verification, Tool::Ffmpeg, command, 0)
+        .run("verify", Stage::Verification, Tool::Ffmpeg, command, 0)
         .await
         .unwrap_err();
-    let d = err.local_media().unwrap();
+    let d = err.diagnostic().unwrap();
     assert_eq!(d.exit_code, Some(0));
     assert_eq!(d.tool, Some(Tool::Ffmpeg));
     let raw = d.stderr().unwrap();
@@ -110,19 +110,19 @@ impl Runner for CorruptTail {
     async fn run(
         &self,
         op: &'static str,
-        stage: LocalStage,
+        stage: Stage,
         tool: Tool,
         cmd: Command,
         _: usize,
     ) -> Result<Vec<u8>, MediaError> {
         assert_eq!(tool, Tool::Ffmpeg);
-        assert_eq!(stage, LocalStage::Render);
+        assert_eq!(stage, Stage::Render);
         let args: Vec<_> = cmd.get_args().collect();
         assert!(args.windows(2).any(|a| a == ["-fps_mode", "passthrough"]));
         tokio::fs::write(Path::new(args.last().unwrap()), b"earlier frame")
             .await
             .unwrap();
-        Err(LocalMediaDiagnostic::new(stage, LocalIssue::ProcessFailure)
+        Err(Diagnostic::new(stage, Issue::ProcessFailure)
             .error(op, "decoder rejected final packet"))
     }
 }
@@ -150,12 +150,12 @@ async fn verifies_displayed_raster_before_publication() {
         async fn run(
             &self,
             _: &'static str,
-            stage: LocalStage,
+            stage: Stage,
             tool: Tool,
             command: Command,
             _: usize,
         ) -> Result<Vec<u8>, MediaError> {
-            assert_eq!((stage, tool), (LocalStage::Render, Tool::Ffmpeg));
+            assert_eq!((stage, tool), (Stage::Render, Tool::Ffmpeg));
             let target = Path::new(command.get_args().last().unwrap());
             ::image::RgbImage::new(4, 2)
                 .save_with_format(target, ::image::ImageFormat::Png)
@@ -166,12 +166,12 @@ async fn verifies_displayed_raster_before_publication() {
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("frame");
     for (report, issue) in [
-        (&b"missing dimensions"[..], LocalIssue::MalformedProbe),
+        (&b"missing dimensions"[..], Issue::MalformedProbe),
         (
             &b"#dimensions 0: 2x4\n"[..],
-            LocalIssue::SizeMismatch {
-                expected: Canvas::exact(2, 4),
-                actual: Canvas::exact(4, 2),
+            Issue::SizeMismatch {
+                expected: Canvas::new(2, 4),
+                actual: Canvas::new(4, 2),
             },
         ),
     ] {
@@ -182,8 +182,8 @@ async fn verifies_displayed_raster_before_publication() {
         .await
         .unwrap_err();
         assert_eq!(error.operation(), Some("extract_last_frame"));
-        assert_eq!(error.local_media().unwrap().issue, issue);
-        assert_eq!(error.local_media().unwrap().stage, LocalStage::Verification);
+        assert_eq!(error.diagnostic().unwrap().issue, issue);
+        assert_eq!(error.diagnostic().unwrap().stage, Stage::Verification);
         assert!(!target.exists());
     }
 }
@@ -199,14 +199,15 @@ async fn corrupt_lossless_jpeg_identifies_source_or_watermark() {
     let incomplete = [0xff, 0xd8, 0xff, 0xc3, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0];
     for index in [0, 1] {
         let mut output = vec![42];
-        let request = if index == 0 {
-            RenderImage::new(&incomplete, &mut output)
+        let plan = if index == 0 {
+            crate::Image::open(&incomplete)
         } else {
-            RenderImage::new(&src, &mut output).with_layer(Layer::image(&incomplete))
+            crate::Image::open(&src).layer(Layer::image(&incomplete))
         };
+        let request = plan.png().to_buffer(&mut output);
         let err = processor.execute(request).await.unwrap_err();
-        let diagnostic = err.local_media().unwrap();
-        assert_eq!(diagnostic.issue, LocalIssue::InvalidMedia);
+        let diagnostic = err.diagnostic().unwrap();
+        assert_eq!(diagnostic.issue, Issue::InvalidMedia);
         assert_eq!(diagnostic.input_index, Some(index));
         assert_eq!(output, [42]);
     }

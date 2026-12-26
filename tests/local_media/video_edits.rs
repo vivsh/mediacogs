@@ -1,10 +1,10 @@
 use super::*;
-use image::{ImageFormat, Rgba, RgbaImage};
+use ::image::{ImageFormat, Rgba, RgbaImage};
 use std::io::Cursor;
 
 fn png(pixels: RgbaImage) -> Vec<u8> {
     let mut buffer = Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(pixels)
+    ::image::DynamicImage::ImageRgba8(pixels)
         .write_to(&mut buffer, ImageFormat::Png)
         .unwrap();
     buffer.into_inner()
@@ -69,18 +69,18 @@ async fn pan_zoom_endpoints_and_overlays() {
     let video = dir.path().join("pan.mp4");
     let start = Rect::new(0, 0, 96, 72);
     let end = Rect::new(48, 24, 64, 48);
-    let canvas = Canvas::exact(64, 48);
-    let r = MediaProcessorOptions::default().create().await.unwrap();
+    let canvas = Canvas::new(64, 48);
+    let r = mediacogs::MediaProcessor::system().await.unwrap();
     r.execute(
-        RenderVideo::new(
-            [Clip::image(&source, 3).with_pan_zoom(start.clone(), end.clone())],
-            &video,
-        )
-        .with_framing(Framing::Cover)
-        .with_fps(12)
-        .with_canvas(canvas)
-        .with_layer(Layer::image(&logo).at(Anchor::BottomRight))
-        .with_layer(Layer::image(&timed).during(1..2)),
+        mediacogs::Video::from_iter([mediacogs::video::Clip::Still(
+            mediacogs::video::Still::new(&source, 3).pan_zoom(start, end),
+        )])
+        .framing(Framing::Cover)
+        .fps(12)
+        .canvas(canvas)
+        .layer(Layer::image(&logo).anchor(Anchor::BottomRight))
+        .layer(Layer::image(&timed).during(1..2))
+        .mp4(&video),
     )
     .await
     .unwrap();
@@ -100,13 +100,15 @@ async fn pan_zoom_endpoints_and_overlays() {
     {
         ImageProcessor::new()
             .execute(
-                RenderImage::new(&source, &mut still)
-                    .with_crop(crop)
-                    .with_fit(Fit::new(canvas, Framing::Cover)),
+                mediacogs::Image::open(&source)
+                    .crop(crop)
+                    .fit(Fit::new(canvas, Framing::Cover))
+                    .png()
+                    .to_buffer(&mut still),
             )
             .await
             .unwrap();
-        let reference = image::load_from_memory(&still).unwrap().into_rgb8();
+        let reference = ::image::load_from_memory(&still).unwrap().into_rgb8();
         let frame = &frames[i * 64 * 48 * 3..][..64 * 48 * 3];
         for (x, y) in [(16, 12), (44, 26)] {
             let expected = reference[(x as u32, y as u32)].0;
@@ -133,14 +135,14 @@ async fn still_clip_single_frame_hold_and_invalid_moves() {
         .save(&source)
         .unwrap();
     let output = dir.path().join("hold.mp4");
-    let r = MediaProcessorOptions::default().create().await.unwrap();
+    let r = mediacogs::MediaProcessor::system().await.unwrap();
     let crop = Rect::new(0, 0, 64, 48);
     r.execute(
-        RenderVideo::new(
-            [Clip::image(&source, 1).with_pan_zoom(crop.clone(), crop.clone())],
-            &output,
-        )
-        .with_framing(Framing::Cover),
+        mediacogs::Video::from_iter([mediacogs::video::Clip::Still(
+            mediacogs::video::Still::new(&source, 1).pan_zoom(crop, crop),
+        )])
+        .framing(Framing::Cover)
+        .mp4(&output),
     )
     .await
     .unwrap();
@@ -153,18 +155,15 @@ async fn still_clip_single_frame_hold_and_invalid_moves() {
     ] {
         let error = r
             .execute(
-                RenderVideo::new(
-                    [Clip::image(&source, frames).with_pan_zoom(crop.clone(), end)],
-                    &invalid,
-                )
-                .with_framing(Framing::Cover),
+                mediacogs::Video::from_iter([mediacogs::video::Clip::Still(
+                    mediacogs::video::Still::new(&source, frames).pan_zoom(crop, end),
+                )])
+                .framing(Framing::Cover)
+                .mp4(&invalid),
             )
             .await
             .unwrap_err();
-        assert_eq!(
-            error.local_media().unwrap().issue,
-            LocalIssue::InvalidRequest
-        );
+        assert_eq!(error.diagnostic().unwrap().issue, Issue::InvalidRequest);
         assert!(!invalid.exists());
     }
 }
@@ -186,14 +185,15 @@ async fn dissolve_fades_overlays_and_soundtrack_share_output_clock() {
     .await;
     let logo = png(RgbaImage::from_pixel(12, 12, Rgba([0, 255, 0, 255])));
     let output = dir.path().join("edited.mp4");
-    let r = MediaProcessorOptions::default().create().await.unwrap();
-    let request = RenderVideo::new([a.as_path(), b.as_path()], &output)
-        .with_transition_after(0, Transition::dissolve(12))
-        .with_effect(Effect::FadeIn { frames: 8 })
-        .with_effect(Effect::FadeOut { frames: 8 })
-        .with_audio(mediacogs::VideoAudio::Replace(&audio))
-        .with_layer(Layer::image(&logo).during(90..92));
-    tokio::time::timeout(Duration::from_secs(60), r.execute(request))
+    let r = mediacogs::MediaProcessor::system().await.unwrap();
+    let plan = mediacogs::Video::new()
+        .append(a.as_path())
+        .join(Transition::dissolve(12), b.as_path())
+        .effect(Effect::FadeIn { frames: 8 })
+        .effect(Effect::FadeOut { frames: 8 })
+        .clip_audio(mediacogs::video::ClipAudio::Replace(&audio))
+        .layer(Layer::image(&logo).during(90..92));
+    tokio::time::timeout(Duration::from_secs(60), r.execute(plan.mp4(&output)))
         .await
         .expect("a long soundtrack must stop at the end of the edited picture")
         .unwrap();
@@ -243,12 +243,19 @@ async fn transitions_count_normalized_frames_at_multiple_boundaries() {
     }
     let paths: Vec<_> = clips.iter().map(|p| p.as_path()).collect();
     let output = dir.path().join("edited.mp4");
-    let r = MediaProcessorOptions::default().create().await.unwrap();
+    let r = mediacogs::MediaProcessor::system().await.unwrap();
     r.execute(
-        RenderVideo::new(paths.iter().copied(), &output)
-            .with_audio(mediacogs::VideoAudio::Silent)
-            .with_transition_after(0, Transition::dissolve(1))
-            .with_transition_after(2, Transition::dissolve(1)),
+        paths
+            .iter()
+            .copied()
+            .enumerate()
+            .fold(mediacogs::Video::new(), |video, (i, clip)| match i {
+                1 => video.join(Transition::dissolve(1), clip),
+                3 => video.join(Transition::dissolve(1), clip),
+                _ => video.append(clip),
+            })
+            .clip_audio(mediacogs::video::ClipAudio::Muted)
+            .mp4(&output),
     )
     .await
     .unwrap();
@@ -264,14 +271,20 @@ async fn transitions_count_normalized_frames_at_multiple_boundaries() {
     let rejected = dir.path().join("invalid.mp4");
     let error = r
         .execute(
-            RenderVideo::new(paths, &rejected)
-                .with_audio(mediacogs::VideoAudio::Silent)
-                .with_transition_after(0, Transition::dissolve(3))
-                .with_transition_after(1, Transition::dissolve(2)),
+            (paths)
+                .into_iter()
+                .enumerate()
+                .fold(mediacogs::Video::new(), |video, (i, clip)| match i {
+                    1 => video.join(Transition::dissolve(3), clip),
+                    2 => video.join(Transition::dissolve(2), clip),
+                    _ => video.append(clip),
+                })
+                .clip_audio(mediacogs::video::ClipAudio::Muted)
+                .mp4(&rejected),
         )
         .await
         .unwrap_err();
-    assert_eq!(error.local_media().unwrap().input_index, Some(1));
+    assert_eq!(error.diagnostic().unwrap().input_index, Some(1));
     assert!(!rejected.exists());
 }
 
@@ -284,13 +297,14 @@ async fn fade_uses_the_capped_timeline_after_overlays() {
     color_clip(&clip, "white", 24, 48).await;
     let logo = png(RgbaImage::from_pixel(12, 12, Rgba([255, 0, 0, 255])));
     let output = dir.path().join("capped.mp4");
-    let r = MediaProcessorOptions::default().create().await.unwrap();
+    let r = mediacogs::MediaProcessor::system().await.unwrap();
     r.execute(
-        RenderVideo::new([clip.as_path()], &output)
-            .with_audio(mediacogs::VideoAudio::Silent)
-            .with_max_seconds(1)
-            .with_layer(Layer::image(&logo))
-            .with_effect(Effect::FadeOut { frames: 1 }),
+        mediacogs::Video::from_iter([clip.as_path()])
+            .clip_audio(mediacogs::video::ClipAudio::Muted)
+            .limit(std::time::Duration::from_secs(1))
+            .layer(Layer::image(&logo))
+            .effect(Effect::FadeOut { frames: 1 })
+            .mp4(&output),
     )
     .await
     .unwrap();

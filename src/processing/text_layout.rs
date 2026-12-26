@@ -1,6 +1,6 @@
 //! CPU text shaping and rasterization with an operation-local font database.
 use super::{
-    Anchor, Font, FontStyle, LocalStage, Size, TextBox, TextOverflow,
+    Anchor, Font, FontStyle, MeasureText, Request, Size, Stage, TextBox, TextOverflow,
     diagnostic::io_error,
     image::{STILL_EDGE, invalid, still_size},
     still_codec, text_effects,
@@ -25,8 +25,8 @@ pub(super) async fn prepare(
     layout(text, style, canvas, op, index, |plan| plan.paint()).await
 }
 pub(super) async fn measure(text: &str, style: TextBox<'_>) -> Result<crate::Canvas, MediaError> {
-    layout(text, style, None, "measure_text", 0, |plan| {
-        Ok(crate::Canvas::exact(plan.output.0, plan.output.1))
+    layout(text, style, None, MeasureText::OPERATION, 0, |plan| {
+        Ok(crate::Canvas::new(plan.output.0, plan.output.1))
     })
     .await
 }
@@ -139,13 +139,13 @@ async fn layout<T: Send + 'static>(
                 "text exceeds the box or 8192-pixel limit, increase the box or reduce font size",
             )
         })?;
-        still_size(crate::Canvas::exact(output.0, output.1), op)?;
+        still_size(crate::Canvas::new(output.0, output.1), op)?;
         // Check the actual ink and effects even when a smaller output clips them.
         if text_effects::needs_buffer(style) {
             let w = bounds[2] as u32 + margins[0] + margins[2];
             let h = bounds[3] as u32 + margins[1] + margins[3];
             still_codec::buffer_limit(w, h, 12)
-                .map_err(|e| still_codec::failure(op, LocalStage::Render, None, e))?;
+                .map_err(|e| still_codec::failure(op, Stage::Render, None, e))?;
         }
         finish(Shaped {
             cache,
@@ -159,7 +159,7 @@ async fn layout<T: Send + 'static>(
         })
     })
     .await
-    .map_err(|err| io_error(op, LocalStage::Render, std::io::Error::other(err)))
+    .map_err(|err| io_error(op, Stage::Render, std::io::Error::other(err)))
     .and_then(|result| result)
     .map_err(|err| err.with_local_input_index(index))
 }
@@ -313,9 +313,30 @@ impl Shaped {
     fn paint(mut self) -> Result<RgbaImage, MediaError> {
         self.render(None)
     }
+    fn highlighted_glyphs(
+        buffer: &Buffer,
+        starts: &[usize],
+        span: &std::ops::Range<usize>,
+        op: &'static str,
+        mut visit: impl FnMut(&cosmic_text::LayoutGlyph, f32, bool),
+    ) -> Result<(), MediaError> {
+        for run in buffer.layout_runs() {
+            let line = *starts
+                .get(run.line_i)
+                .ok_or_else(|| invalid(op, "invalid text line"))?;
+            for glyph in run.glyphs {
+                let (a, b) = (line + glyph.start, line + glyph.end);
+                if [span.start, span.end].iter().any(|&i| i > a && i < b) {
+                    return Err(invalid(op, "highlight splits a glyph cluster"));
+                }
+                visit(glyph, run.line_y, a >= span.start && b <= span.end);
+            }
+        }
+        Ok(())
+    }
     fn render(
         &mut self,
-        mark: Option<(std::ops::Range<usize>, [u8; 3], &str)>,
+        mark: Option<(std::ops::Range<usize>, [u8; 3], &[usize])>,
     ) -> Result<RgbaImage, MediaError> {
         let Self {
             cache,
@@ -329,7 +350,7 @@ impl Shaped {
         let [r, g, b, _] = style.color;
         let color = Color::rgb(r, g, b);
         still_codec::buffer_limit(w, h, 4)
-            .map_err(|err| still_codec::failure(op, LocalStage::Render, None, err))?;
+            .map_err(|err| still_codec::failure(op, Stage::Render, None, err))?;
         let mut pixels = RgbaImage::new(w, h);
         let mut ink = |x: i32, y: i32, pixel: Color| {
             if pixel.a() != 0 {
@@ -338,30 +359,18 @@ impl Shaped {
                     .blend(&Rgba([pixel.r(), pixel.g(), pixel.b(), pixel.a()]));
             }
         };
-        if let Some((span, rgb, text)) = mark {
-            let starts: Vec<_> = std::iter::once(0)
-                .chain(text.match_indices('\n').map(|(i, _)| i + 1))
-                .collect();
-            for run in buffer.layout_runs() {
-                let line = *starts
-                    .get(run.line_i)
-                    .ok_or_else(|| invalid(op, "invalid text line"))?;
-                for g in run.glyphs {
-                    let (a, b) = (line + g.start, line + g.end);
-                    if [span.start, span.end].iter().any(|&i| i > a && i < b) {
-                        return Err(invalid(op, "highlight splits a glyph cluster"));
-                    }
-                    let c = if a >= span.start && b <= span.end {
-                        Color::rgb(rgb[0], rgb[1], rgb[2])
-                    } else {
-                        color
-                    };
-                    let p = g.physical((0., run.line_y), 1.);
-                    cache.with_pixels(fonts, p.cache_key, c, |x, y, pixel| {
-                        ink(p.x + x, p.y + y, pixel)
-                    });
-                }
-            }
+        if let Some((span, rgb, starts)) = mark {
+            Self::highlighted_glyphs(buffer, starts, &span, op, |glyph, y, selected| {
+                let c = if selected {
+                    Color::rgb(rgb[0], rgb[1], rgb[2])
+                } else {
+                    color
+                };
+                let p = glyph.physical((0., y), 1.);
+                cache.with_pixels(fonts, p.cache_key, c, |x, y, pixel| {
+                    ink(p.x + x, p.y + y, pixel)
+                });
+            })?;
         } else {
             buffer.draw(fonts, cache, color, |x, y, _, _, pixel| ink(x, y, pixel));
         }
@@ -392,7 +401,7 @@ async fn load_font(
         Some(Font::File(path)) => {
             use tokio::io::AsyncReadExt;
             let font_error =
-                |err| io_error(op, LocalStage::Validation, err).with_local_input_index(index);
+                |err| io_error(op, Stage::Validation, err).with_local_input_index(index);
             let file = tokio::fs::File::open(super::client::file(path).map_err(font_error)?)
                 .await
                 .map_err(font_error)?;
@@ -419,7 +428,7 @@ pub(super) async fn caption<T: Send + 'static>(
     mut output: impl FnMut(RgbaImage) -> Result<T, MediaError> + Send + 'static,
 ) -> Result<Vec<(u32, T)>, MediaError> {
     let marks = cue.highlights.to_vec();
-    let text = cue.text.to_owned();
+    let starts = line_starts(cue.text);
     let frames = cue.frames.clone();
     let op = "render_video";
     layout(
@@ -442,7 +451,7 @@ pub(super) async fn caption<T: Send + 'static>(
                 last = m.frames.end;
                 paint(
                     m.frames.start,
-                    shape.render(Some((m.bytes, m.color, &text)))?,
+                    shape.render(Some((m.bytes, m.color, &starts)))?,
                 )?;
             }
             if last < frames.end - frames.start {
@@ -451,5 +460,32 @@ pub(super) async fn caption<T: Send + 'static>(
             Ok(changes)
         },
     )
+    .await
+}
+
+#[cfg(feature = "ffmpeg")]
+fn line_starts(text: &str) -> Vec<usize> {
+    std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+        .collect()
+}
+
+/// Checks shaping and highlight boundaries without allocating or staging a caption raster.
+#[cfg(feature = "ffmpeg")]
+pub(super) async fn validate_caption(
+    cue: &super::Cue<'_>,
+    style: TextBox<'_>,
+    canvas: (u32, u32),
+    index: usize,
+) -> Result<(), MediaError> {
+    let starts = line_starts(cue.text);
+    let marks = cue.highlights.to_vec();
+    let op = "render_video";
+    layout(cue.text, style, Some(canvas), op, index, move |shape| {
+        for mark in marks {
+            Shaped::highlighted_glyphs(&shape.buffer, &starts, &mark.bytes, op, |_, _, _| {})?;
+        }
+        Ok(())
+    })
     .await
 }

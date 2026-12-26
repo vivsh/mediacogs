@@ -1,5 +1,7 @@
 //! Content-based still-image decoding and verification on Tokio's blocking pool.
-use super::{ImageInput, MediaInfo, MediaProfile, StreamInfo, StreamKind, diagnostic::*};
+use super::{
+    ImageInput, MediaInfo, MediaProfile, ProbeMedia, Request, StreamInfo, StreamKind, diagnostic::*,
+};
 use crate::{Canvas, MediaError};
 use image::{
     DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageReader, ImageResult, RgbaImage,
@@ -13,26 +15,24 @@ use std::{
 /// Translate native codec and filesystem errors with the failing source or watermark index.
 pub(crate) fn failure(
     op: &'static str,
-    stage: LocalStage,
+    stage: Stage,
     index: Option<usize>,
     error: ImageError,
 ) -> MediaError {
     let issue = match &error {
-        ImageError::IoError(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-            LocalIssue::InvalidMedia
-        }
-        ImageError::IoError(e) => LocalIssue::Io(e.kind(), e.raw_os_error()),
-        ImageError::Limits(_) => LocalIssue::OutputLimit,
-        _ => LocalIssue::InvalidMedia,
+        ImageError::IoError(e) if e.kind() == io::ErrorKind::UnexpectedEof => Issue::InvalidMedia,
+        ImageError::IoError(e) => Issue::Io(e.kind(), e.raw_os_error()),
+        ImageError::Limits(_) => Issue::OutputLimit,
+        _ => Issue::InvalidMedia,
     };
-    let mut diagnostic = LocalMediaDiagnostic::new(stage, issue);
+    let mut diagnostic = Diagnostic::new(stage, issue);
     diagnostic.input_index = index;
     diagnostic.error(op, format!("Still image {stage:?} failed: {error}"))
 }
 
 pub(super) async fn blocking<T: Send + 'static>(
     op: &'static str,
-    stage: LocalStage,
+    stage: Stage,
     index: Option<usize>,
     work: impl FnOnce() -> ImageResult<T> + Send + 'static,
 ) -> Result<T, MediaError> {
@@ -54,7 +54,7 @@ fn codec(format: Option<ImageFormat>) -> Option<&'static str> {
 /// Only recognized standalone stills take the native probe path. Containers proceed to ffprobe.
 pub(super) async fn probe(path: &Path) -> Result<Option<MediaInfo>, MediaError> {
     let path = path.to_owned();
-    blocking("probe_media", LocalStage::Probe, Some(0), move || {
+    blocking(ProbeMedia::OPERATION, Stage::Probe, Some(0), move || {
         let mut reader = BufReader::new(File::open(path)?);
         let format = image::guess_format(reader.fill_buf()?).ok();
         let Some((format, codec)) = format.zip(codec(format)) else {
@@ -80,7 +80,7 @@ pub(super) async fn probe(path: &Path) -> Result<Option<MediaInfo>, MediaError> 
             ImageReader::with_format(reader, format).into_dimensions()?
         };
         let mut picture = StreamInfo::new(StreamKind::Video, codec);
-        picture.canvas = Some(Canvas::exact(w, h));
+        picture.canvas = Some(Canvas::new(w, h));
         Ok(Some(MediaInfo::new(None, vec![picture])))
     })
     .await
@@ -308,7 +308,7 @@ fn read_checked(
 /// Blocking workers own their inputs through completion, including when the caller drops the future.
 pub(crate) async fn decode(
     op: &'static str,
-    stage: LocalStage,
+    stage: Stage,
     index: usize,
     source: ImageInput<'_>,
     expected: Option<ImageFormat>,
@@ -338,13 +338,13 @@ pub(super) fn verify(
     expected: (u32, u32),
 ) -> Result<(), MediaError> {
     let (pixels, _) =
-        read(reader, Some(format)).map_err(|e| failure(op, LocalStage::Verification, None, e))?;
+        read(reader, Some(format)).map_err(|e| failure(op, Stage::Verification, None, e))?;
     if pixels.dimensions() != expected {
-        return Err(LocalMediaDiagnostic::new(
-            LocalStage::Verification,
-            LocalIssue::SizeMismatch {
-                expected: Canvas::exact(expected.0, expected.1),
-                actual: Canvas::exact(pixels.width(), pixels.height()),
+        return Err(Diagnostic::new(
+            Stage::Verification,
+            Issue::SizeMismatch {
+                expected: Canvas::new(expected.0, expected.1),
+                actual: Canvas::new(pixels.width(), pixels.height()),
             },
         )
         .error(op, "encoded dimensions differ from the requested raster"));
@@ -361,11 +361,11 @@ pub(super) async fn verify_file(
 ) -> Result<(), MediaError> {
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || {
-        let file = File::open(path).map_err(|e| io_error(op, LocalStage::Verification, e))?;
+        let file = File::open(path).map_err(|e| io_error(op, Stage::Verification, e))?;
         verify(op, BufReader::new(file), format, expected)
     })
     .await
-    .map_err(|e| io_error(op, LocalStage::Verification, io::Error::other(e)))?
+    .map_err(|e| io_error(op, Stage::Verification, io::Error::other(e)))?
 }
 
 /// Decode a still throughout for the requested image profile.
@@ -376,7 +376,7 @@ pub(super) async fn validate(
 ) -> Result<(), MediaError> {
     decode(
         op,
-        LocalStage::Verification,
+        Stage::Verification,
         0,
         path.into(),
         (expected == MediaProfile::Png).then_some(ImageFormat::Png),
@@ -391,7 +391,7 @@ pub(super) async fn mask(
     input: ImageInput<'_>,
     alpha: bool,
 ) -> Result<RgbaImage, MediaError> {
-    let stage = LocalStage::Validation;
+    let stage = Stage::Validation;
     let (pixels, _) = match input {
         ImageInput::File(p) => {
             let p = p.to_owned();

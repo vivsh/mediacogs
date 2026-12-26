@@ -5,12 +5,12 @@ impl Runner for Prefix {
     async fn run(
         &self,
         _: &'static str,
-        stage: LocalStage,
+        stage: Stage,
         tool: Tool,
         cmd: Command,
         limit: usize,
     ) -> Result<Vec<u8>, MediaError> {
-        assert_eq!((stage, tool), (LocalStage::Validation, Tool::Ffmpeg));
+        assert_eq!((stage, tool), (Stage::Validation, Tool::Ffmpeg));
         assert!(limit <= 16384);
         let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
         assert!(
@@ -31,8 +31,8 @@ impl Runner for Prefix {
 #[tokio::test]
 async fn capped_probe_stops_at_limit_and_requires_final_evidence() {
     let clip = AudioClip::new(Path::new("long.webm"))
-        .with_max_duration(AudioTime::Samples(4800))
-        .with_fade_in(AudioTime::Samples(10));
+        .limit(AudioTime::Samples(4800))
+        .fade_in(AudioTime::Samples(10));
     let mut graph = String::new();
     let measured = selection(
         &Prefix(b"out_time_us=50000\nprogress=end\n"),
@@ -54,6 +54,6 @@ async fn capped_probe_stops_at_limit_and_requires_final_evidence() {
         let err = selection(&Prefix(bad), &clip, 0, OP, true, &mut graph)
             .await
             .unwrap_err();
-        assert_eq!(err.local_media().unwrap().issue, LocalIssue::MalformedProbe);
+        assert_eq!(err.diagnostic().unwrap().issue, Issue::MalformedProbe);
     }
 }

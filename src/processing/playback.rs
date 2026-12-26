@@ -51,46 +51,23 @@ pub enum Playback {
     },
 }
 impl Clip<'_> {
-    /// Select an exact half-open range on the normalized source clock.
-    pub fn with_trim(mut self, range: std::ops::Range<u32>) -> Self {
-        match &mut self {
-            Self::Video { trim, .. } | Self::Image { trim, .. } => *trim = Some(range),
-        }
-        self
-    }
-    /// Select playback for a moving source. Stills use their explicit duration.
-    pub fn with_playback(mut self, value: Playback) -> Self {
-        match &mut self {
-            Self::Video { playback, .. } | Self::Image { playback, .. } => *playback = value,
-        }
-        self
-    }
     pub(super) fn edited(&self) -> bool {
-        matches!(self,Self::Video{trim,playback,crops,..} if trim.is_some()||*playback!=Playback::Original||crops.is_some())
+        matches!(self,Self::Video(super::VideoClip{trim,playback,crops,..}) if trim.is_some()||*playback!=Playback::Original||crops.is_some())
     }
     pub(super) fn validate(&self) -> Result<(), MediaError> {
         match self {
-            Self::Image {
-                frames,
-                trim,
-                playback,
-                ..
-            } if *frames == 0
-                || *frames > i32::MAX as u32
-                || trim.is_some()
-                || *playback != Playback::Original =>
-            {
+            Self::Still(still) if still.frames == 0 || still.frames > i32::MAX as u32 => {
                 Err(invalid(
                     OP,
-                    "stills require positive frame counts and cannot use video playback controls",
+                    "stills require a positive frame count within the signed 32-bit limit",
                 ))
             }
-            Self::Video {
+            Self::Video(super::VideoClip {
                 trim,
                 playback,
                 crops,
                 ..
-            } => {
+            }) => {
                 if trim.as_ref().is_some_and(|r| r.is_empty())
                     || crops
                         .as_ref()

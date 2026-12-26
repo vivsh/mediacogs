@@ -31,10 +31,7 @@ async fn downloads_ffmpeg_pair() {
 
     #[cfg(feature = "ffmpeg")]
     {
-        use mediacogs::{
-            Canvas, Clip, ImageProcessor, Layer, MediaProcessorOptions, RenderImage, RenderVideo,
-            VideoEncoding,
-        };
+        use mediacogs::{Canvas, ImageProcessor, Layer, video::VideoEncoding};
         let capabilities = tokio::process::Command::new(directory.join("ffmpeg"))
             .args(["-hide_banner", "-encoders"])
             .output()
@@ -42,22 +39,29 @@ async fn downloads_ffmpeg_pair() {
             .unwrap();
         assert!(capabilities.status.success());
         if String::from_utf8_lossy(&capabilities.stdout).contains("libwebp_anim") {
-            let p = MediaProcessorOptions::default()
-                .with_tools(directory.join("ffmpeg"), directory.join("ffprobe"))
-                .create()
-                .await
-                .unwrap();
+            let p = mediacogs::MediaProcessor::with_tools(
+                directory.join("ffmpeg"),
+                directory.join("ffprobe"),
+            )
+            .await
+            .unwrap();
             let mut png = Vec::new();
             ImageProcessor
-                .execute(RenderImage::blank(Canvas::exact(64, 64), &mut png))
+                .execute(
+                    mediacogs::Image::blank(Canvas::new(64, 64))
+                        .png()
+                        .to_buffer(&mut png),
+                )
                 .await
                 .unwrap();
             let target = root.path().join("animation.webp");
             p.execute(
-                RenderVideo::new([Clip::image(&png, 6)], &target)
-                    .with_fps(10)
-                    .with_layer(Layer::color([255, 0, 0, 255]).during(2..4))
-                    .with_encoding(VideoEncoding::AnimatedWebP),
+                mediacogs::Video::from_iter([mediacogs::video::Clip::Still(
+                    mediacogs::video::Still::new(&png, 6),
+                )])
+                .fps(10)
+                .layer(Layer::color([255, 0, 0, 255]).during(2..4))
+                .file(&target, VideoEncoding::AnimatedWebP),
             )
             .await
             .unwrap();

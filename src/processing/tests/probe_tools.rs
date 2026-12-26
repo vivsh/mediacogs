@@ -6,7 +6,7 @@ impl Runner for Reply {
     async fn run(
         &self,
         _: &'static str,
-        _: LocalStage,
+        _: Stage,
         tool: Tool,
         _: Command,
         _: usize,
@@ -23,20 +23,19 @@ async fn rejects_malformed_evidence() {
         .await
         .unwrap_err();
     assert!(err.source().is_some());
-    assert_eq!(err.local_media().unwrap().issue, LocalIssue::MalformedProbe);
+    assert_eq!(err.diagnostic().unwrap().issue, Issue::MalformedProbe);
     let invalid=Reply(br#"{"format":{"duration":"2.0"},"streams":[{"codec_type":"audio","codec_name":"aac","disposition":{"attached_pic":0},"duration":"broken"}]}"#);
-    let request = AudioDuration::new(file).with_basis(DurationBasis::StreamOrContainer);
+    let request = AudioDuration::new(file).basis(DurationBasis::StreamOrContainer);
     let err = duration(&invalid, request, "audio_duration")
         .await
         .unwrap_err();
-    assert_eq!(err.local_media().unwrap().issue, LocalIssue::MalformedProbe);
+    assert_eq!(err.diagnostic().unwrap().issue, Issue::MalformedProbe);
 }
 /// Unavailable stream duration falls back to the positive container measurement.
 #[tokio::test]
 async fn unavailable_duration_can_fall_back() {
     let valid=Reply(br#"{"format":{"duration":"2.5"},"streams":[{"codec_type":"audio","codec_name":"aac","disposition":{"attached_pic":0},"duration":"N/A"}]}"#);
-    let request =
-        AudioDuration::new(Path::new("unused")).with_basis(DurationBasis::StreamOrContainer);
+    let request = AudioDuration::new(Path::new("unused")).basis(DurationBasis::StreamOrContainer);
     assert_eq!(
         duration(&valid, request, "audio_duration").await.unwrap(),
         Duration::from_millis(2500)
@@ -52,12 +51,12 @@ async fn thumbnail_uses_native_stream_ticks() {
         async fn run(
             &self,
             _: &'static str,
-            stage: LocalStage,
+            stage: Stage,
             tool: Tool,
             cmd: Command,
             _: usize,
         ) -> Result<Vec<u8>, MediaError> {
-            assert_eq!((stage, tool), (LocalStage::Probe, Tool::Ffprobe));
+            assert_eq!((stage, tool), (Stage::Probe, Tool::Ffprobe));
             let mut args = cmd.get_args();
             if let Some(path) = args.find(|arg| *arg == "-o").and_then(|_| args.next()) {
                 tokio::fs::write(path, self.0).await.unwrap();
@@ -88,9 +87,6 @@ async fn thumbnail_uses_native_stream_ticks() {
         let error = frame_at(frames, "video_thumbnail", file, at)
             .await
             .unwrap_err();
-        assert_eq!(
-            error.local_media().unwrap().issue,
-            LocalIssue::MalformedProbe
-        );
+        assert_eq!(error.diagnostic().unwrap().issue, Issue::MalformedProbe);
     }
 }

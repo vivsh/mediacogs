@@ -1,5 +1,5 @@
 use super::{
-    ExecuteLocal, ImageEncoding, ImageOutput, LocalRequest, LocalStage, MediaProcessor, Tool,
+    Execute, ImageEncoding, ImageOutput, MediaProcessor, Request, Stage, Tool,
     client::private,
     probe, still_codec,
     thumbnail::{thumbnail, validate},
@@ -12,25 +12,54 @@ use std::{path::Path, time::Duration};
 #[non_exhaustive]
 pub struct VideoThumbnail<'a> {
     /// Local, seekable video file.
-    pub input: &'a Path,
+    pub(super) input: &'a Path,
     /// New image file or buffer to replace after verification.
-    pub output: ImageOutput<'a>,
+    pub(super) output: ImageOutput<'a>,
     /// Maximum output width, from 1 through 4096.
-    pub max_width: u32,
+    pub(super) max_width: u32,
     /// Maximum output height, from 1 through 4096.
-    pub max_height: u32,
+    pub(super) max_height: u32,
     /// Time since the first displayed picture. The picture end is exclusive.
-    pub timestamp: Duration,
+    pub(super) timestamp: Duration,
     /// Output codec, independent of the destination filename.
-    pub encoding: ImageEncoding,
+    pub(super) encoding: ImageEncoding,
 }
 impl<'a> VideoThumbnail<'a> {
+    /// Returns the requested input.
+    pub fn input(&self) -> &'a Path {
+        self.input
+    }
+    /// Returns the requested output.
+    pub fn output(&self) -> &ImageOutput<'a> {
+        &self.output
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn into_output(self) -> ImageOutput<'a> {
+        self.output
+    }
+    /// Returns the requested max width.
+    pub fn max_width(&self) -> u32 {
+        self.max_width
+    }
+    /// Returns the requested max height.
+    pub fn max_height(&self) -> u32 {
+        self.max_height
+    }
+    /// Returns the requested timestamp.
+    pub fn get_timestamp(&self) -> Duration {
+        self.timestamp
+    }
+    /// Returns the requested encoding.
+    pub fn get_encoding(&self) -> ImageEncoding {
+        self.encoding
+    }
+
     /// Builds a PNG thumbnail request for the first displayed picture.
     pub fn new(
         input: &'a Path,
-        output: impl Into<ImageOutput<'a>>,
         max_width: u32,
         max_height: u32,
+        output: impl Into<ImageOutput<'a>>,
     ) -> Self {
         Self {
             input,
@@ -42,29 +71,34 @@ impl<'a> VideoThumbnail<'a> {
         }
     }
     /// Selects the frame on screen at this playback time. An out-of-range time fails execution.
-    pub fn with_timestamp(mut self, timestamp: Duration) -> Self {
+    #[must_use]
+    pub fn timestamp(mut self, timestamp: Duration) -> Self {
         self.timestamp = timestamp;
         self
     }
     /// Selects PNG, JPEG with a quality setting, or lossless WebP.
-    pub fn with_encoding(mut self, encoding: ImageEncoding) -> Self {
+    #[must_use]
+    pub fn encoding(mut self, encoding: ImageEncoding) -> Self {
         self.encoding = encoding;
         self
     }
 }
 impl private::Sealed for VideoThumbnail<'_> {}
-impl LocalRequest for VideoThumbnail<'_> {
+impl Request for VideoThumbnail<'_> {
     type Output = ();
+    const OPERATION: &'static str = "video_thumbnail";
 }
-impl ExecuteLocal<VideoThumbnail<'_>> for MediaProcessor {
+impl Execute<VideoThumbnail<'_>> for MediaProcessor {
     async fn execute(&self, req: VideoThumbnail<'_>) -> Result<(), MediaError> {
-        video(self, req).await
+        async { video(self, req).await }
+            .await
+            .map_err(MediaError::before_publication)
     }
 }
 
 /// Decode one displayed frame to private scratch space, release it, then publish the verified thumbnail.
 async fn video(r: &impl Runner, req: VideoThumbnail<'_>) -> Result<(), MediaError> {
-    const OP: &str = "video_thumbnail";
+    const OP: &str = VideoThumbnail::OPERATION;
     let bounds = validate(OP, req.max_width, req.max_height, req.encoding)?;
     let index = if req.timestamp.is_zero() {
         0
@@ -74,7 +108,7 @@ async fn video(r: &impl Runner, req: VideoThumbnail<'_>) -> Result<(), MediaErro
     let (pixels, sar) = tools::staged(
         OP,
         None,
-        LocalStage::Render,
+        Stage::Render,
         "Thumbnail frame decoded",
         async |dir| {
             let path = dir.join("picture");
@@ -98,10 +132,10 @@ async fn video(r: &impl Runner, req: VideoThumbnail<'_>) -> Result<(), MediaErro
                     "1",
                 ])
                 .arg(&path);
-            r.run(OP, LocalStage::Render, Tool::Ffmpeg, cmd, 0).await?;
+            r.run(OP, Stage::Render, Tool::Ffmpeg, cmd, 0).await?;
             still_codec::decode(
                 OP,
-                LocalStage::Verification,
+                Stage::Verification,
                 0,
                 path.as_path().into(),
                 Some(image::ImageFormat::Png),

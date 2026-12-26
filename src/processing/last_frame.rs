@@ -1,5 +1,5 @@
 use super::{
-    ExecuteLocal, LocalRequest, MediaProcessor,
+    Execute, MediaProcessor, Request,
     client::private,
     diagnostic::*,
     tools::{self, Runner},
@@ -11,29 +11,41 @@ use std::path::Path;
 #[non_exhaustive]
 pub struct ExtractLastFrame<'a> {
     /// Seekable local clip.
-    pub input: &'a Path,
+    pub(super) input: &'a Path,
     /// New destination. Existing files are preserved.
-    pub output: &'a Path,
+    pub(super) output: &'a Path,
 }
 impl<'a> ExtractLastFrame<'a> {
+    /// Returns the requested input.
+    pub fn input(&self) -> &'a Path {
+        self.input
+    }
+    /// Returns the requested output.
+    pub fn output(&self) -> &'a Path {
+        self.output
+    }
+
     /// Constructs a request borrowing both paths through completion.
     pub fn new(input: &'a Path, output: &'a Path) -> Self {
         Self { input, output }
     }
 }
 impl private::Sealed for ExtractLastFrame<'_> {}
-impl LocalRequest for ExtractLastFrame<'_> {
+impl Request for ExtractLastFrame<'_> {
     type Output = ();
+    const OPERATION: &'static str = "extract_last_frame";
 }
-impl ExecuteLocal<ExtractLastFrame<'_>> for MediaProcessor {
+impl Execute<ExtractLastFrame<'_>> for MediaProcessor {
     async fn execute(&self, req: ExtractLastFrame<'_>) -> Result<(), MediaError> {
-        extract(self, req).await
+        extract(self, req)
+            .await
+            .map_err(MediaError::before_publication)
     }
 }
 
 /// Decode through EOF and check that the produced PNG can be decoded before publication.
 async fn extract(r: &impl Runner, req: ExtractLastFrame<'_>) -> Result<(), MediaError> {
-    const OP: &str = "extract_last_frame";
+    const OP: &str = ExtractLastFrame::OPERATION;
     tools::render(OP, req.output, async |path| {
         let mut cmd = tools::command(Tool::Ffmpeg);
         cmd.args(["-err_detect", "explode"]);
@@ -66,11 +78,9 @@ async fn extract(r: &impl Runner, req: ExtractLastFrame<'_>) -> Result<(), Media
             "1",
         ])
         .arg(path);
-        let record = r
-            .run(OP, LocalStage::Render, Tool::Ffmpeg, cmd, 4096)
-            .await?;
+        let record = r.run(OP, Stage::Render, Tool::Ffmpeg, cmd, 4096).await?;
         let expected = displayed_dimensions(&record).ok_or_else(|| {
-            LocalMediaDiagnostic::new(LocalStage::Verification, LocalIssue::MalformedProbe)
+            Diagnostic::new(Stage::Verification, Issue::MalformedProbe)
                 .error(OP, "FFmpeg did not report the displayed frame dimensions")
         })?;
         super::still_codec::verify_file(OP, path, ::image::ImageFormat::Png, expected).await

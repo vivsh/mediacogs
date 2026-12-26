@@ -1,5 +1,5 @@
 //! Plain-text subtitle interchange and borrowed, frame-aligned captions.
-use super::{Layer, TextBox, image::invalid, layer::Content};
+use super::{Layer, RenderVideo, Request, TextBox, image::invalid, layer::Content};
 use crate::MediaError;
 use std::{ops::Range, time::Duration};
 const OP: &str = "subtitles";
@@ -33,15 +33,16 @@ impl<'a> Cue<'a> {
         }
     }
     /// Use cue-relative colored spans.
-    pub fn with_highlights(mut self, value: &'a [Highlight]) -> Self {
+    #[must_use]
+    pub fn highlights(mut self, value: &'a [Highlight]) -> Self {
         self.highlights = value;
         self
     }
 }
 impl<'a> Layer<'a> {
     /// Paint a track of ordered, disjoint cues through the shared text renderer.
-    pub fn subtitles(style: TextBox<'a>, cues: &'a [Cue<'a>]) -> Self {
-        Self::new(Content::Subtitles(style, cues))
+    pub fn subtitles(cues: &'a [Cue<'a>], style: TextBox<'a>) -> Self {
+        Self::new(Content::Subtitles { style, cues })
     }
 }
 /// Interchange cue with the original timestamp precision.
@@ -160,24 +161,14 @@ impl SubtitleFormat {
     }
     /// Write without rounding timestamps. Requires whole milliseconds.
     pub fn encode(self, cues: &[TimedCue]) -> Result<String, MediaError> {
+        Self::validate_cues(cues)?;
+        self.encode_validated(cues)
+    }
+
+    pub(super) fn validate_cues(cues: &[TimedCue]) -> Result<(), MediaError> {
         if cues.is_empty() || cues.len() > 65536 {
             return Err(invalid(OP, "expected 1 to 65536 cues"));
         }
-        let stamp = |d: Duration| {
-            format!(
-                "{:02}:{:02}:{:02}{}{:03}",
-                d.as_secs() / 3600,
-                d.as_secs() / 60 % 60,
-                d.as_secs() % 60,
-                self.sep(),
-                d.subsec_millis()
-            )
-        };
-        let mut out = if self == Self::Srt {
-            String::new()
-        } else {
-            "WEBVTT\n\n".into()
-        };
         let mut end = Duration::ZERO;
         for (i, c) in cues.iter().enumerate() {
             if c.time.is_empty()
@@ -194,11 +185,33 @@ impl SubtitleFormat {
                 ));
             }
             end = c.time.end;
+        }
+        Ok(())
+    }
+
+    /// Serialize an unchanged cue slice already checked by request validation.
+    pub(super) fn encode_validated(self, cues: &[TimedCue]) -> Result<String, MediaError> {
+        let stamp = |d: Duration| {
+            format!(
+                "{:02}:{:02}:{:02}{}{:03}",
+                d.as_secs() / 3600,
+                d.as_secs() / 60 % 60,
+                d.as_secs() % 60,
+                self.sep(),
+                d.subsec_millis()
+            )
+        };
+        let mut out = if self == Self::Srt {
+            String::new()
+        } else {
+            "WEBVTT\n\n".into()
+        };
+        for (i, c) in cues.iter().enumerate() {
             out.push_str(&format!(
                 "{}\n{} --> {}\n{}\n\n",
                 i + 1,
                 stamp(c.time.start),
-                stamp(end),
+                stamp(c.time.end),
                 c.text
             ));
             if out.len() > 8 * 1024 * 1024 {
@@ -208,6 +221,7 @@ impl SubtitleFormat {
         Ok(out)
     }
 }
+
 fn plain(s: &str) -> bool {
     !s.trim().is_empty()
         && s.len() <= 65536
@@ -218,7 +232,7 @@ fn plain(s: &str) -> bool {
         && !s.contains("{\\")
 }
 
-use super::{LocalStage, diagnostic::io_error, still_codec};
+use super::{Stage, diagnostic::io_error, still_codec};
 use std::path::{Path, PathBuf};
 fn timing(starts: &[u32], base: usize) -> String {
     if starts.len() == 1 {
@@ -235,38 +249,38 @@ fn timing(starts: &[u32], base: usize) -> String {
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Validate the entire script before visibility can eliminate the layer.
-pub(super) fn validate(layer: &Layer<'_>, canvas: (u32, u32), len: u32) -> Result<(), MediaError> {
-    let Content::Subtitles(style, cues) = layer.content else {
+pub(super) fn validate_structure(layer: &Layer<'_>, layer_index: usize) -> Result<(), MediaError> {
+    let Content::Subtitles { cues, .. } = layer.content else {
         return Ok(());
     };
     if cues.is_empty()
         || cues.len() > 4096
-        || layer.width.is_some()
+        || layer.get_sizing() != super::Sizing::Natural
         || layer.mask.is_some()
         || layer.radius != 0
-        || layer.resolved_fit(canvas).is_some()
     {
         return Err(invalid(
-            OP,
+            RenderVideo::OPERATION,
             "subtitles require 1 to 4096 cues and TextBox geometry",
-        ));
+        )
+        .at_input(crate::error::InputLocation::Layer(layer_index)));
     }
     let mut end = 0;
     let mut changes = 0;
     for (ordinal, cue) in cues.iter().enumerate() {
-        if cue.frames.is_empty()
-            || cue.frames.start < end
-            || cue.frames.end > len
-            || cue.highlights.len() > 256
-        {
-            return Err(invalid(
-                OP,
-                &format!("invalid timing or excessive changes at cue {ordinal}"),
-            ));
+        let bad_cue = |message| {
+            invalid(
+                RenderVideo::OPERATION,
+                &format!("{message} at cue {ordinal}"),
+            )
+            .at_input(crate::error::InputLocation::Cue {
+                layer: layer_index,
+                cue: ordinal,
+            })
+        };
+        if cue.frames.is_empty() || cue.frames.start < end || cue.highlights.len() > 256 {
+            return Err(bad_cue("invalid timing or excessive cue changes"));
         }
-        super::text_layout::resolve_box(cue.text, style, Some(canvas), OP, ordinal).map_err(
-            |e| invalid(OP, &format!("invalid layout at cue {ordinal}: {e}")).with_source(e),
-        )?;
         changes += usize::from(cue.frames.start > end);
         end = cue.frames.end;
         let mut last = 0;
@@ -277,17 +291,46 @@ pub(super) fn validate(layer: &Layer<'_>, canvas: (u32, u32), len: u32) -> Resul
                 || mark.bytes.is_empty()
                 || cue.text.get(mark.bytes.clone()).is_none()
             {
-                return Err(invalid(
-                    OP,
-                    &format!("invalid highlight range at cue {ordinal}"),
-                ));
+                return Err(bad_cue("invalid highlight range"));
             }
             changes += 1 + usize::from(mark.frames.start > last);
             last = mark.frames.end;
         }
         changes += usize::from(last < end - cue.frames.start);
         if changes > 4096 {
-            return Err(invalid(OP, &format!("excessive changes at cue {ordinal}")));
+            return Err(bad_cue("excessive cue changes"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_bounds(
+    layer: &Layer<'_>,
+    canvas: (u32, u32),
+    length: u32,
+    index: usize,
+) -> Result<(), MediaError> {
+    if let Content::Subtitles { style, cues } = layer.content {
+        for (ordinal, cue) in cues.iter().enumerate() {
+            let location = crate::error::InputLocation::Cue {
+                layer: index,
+                cue: ordinal,
+            };
+            if cue.frames.end > length {
+                return Err(invalid(
+                    RenderVideo::OPERATION,
+                    &format!("cue {ordinal} exceeds the active interval"),
+                )
+                .at_input(location));
+            }
+            super::text_layout::resolve_box(
+                cue.text,
+                style,
+                Some(canvas),
+                RenderVideo::OPERATION,
+                ordinal,
+            )
+            .map_err(|error| error.at_input(location))?;
         }
     }
     Ok(())
@@ -303,13 +346,13 @@ pub(super) async fn stage(
     len: u32,
     fps: u32,
 ) -> Result<(PathBuf, String, (u32, u32)), MediaError> {
-    let Content::Subtitles(style, cues) = layer.content else {
+    let Content::Subtitles { style, cues } = layer.content else {
         return Err(invalid(OP, "expected a subtitle layer"));
     };
     let dir = staging.with_file_name(format!("track{i}"));
     tokio::fs::create_dir(&dir)
         .await
-        .map_err(|e| io_error(OP, LocalStage::Render, e))?;
+        .map_err(|e| io_error(OP, Stage::Render, e))?;
     let mut starts = Vec::new();
     let mut rasters = Vec::new();
     let mut end = 0;
@@ -326,12 +369,12 @@ pub(super) async fn stage(
         let transform = layer.transform;
         let mut remaining = MAX_BYTES - bytes;
         let changes = super::text_layout::caption(cue, style, canvas, i, move |raster| {
-            let error = |e| still_codec::failure(OP, LocalStage::Render, Some(i), e);
+            let error = |e| still_codec::failure(OP, Stage::Render, Some(i), e);
             let raster = transform.apply(raster).map_err(error)?;
             let dest = path.join(format!("{n:04}.png"));
             raster.save(&dest).map_err(error)?;
             let size = std::fs::metadata(dest)
-                .map_err(|e| io_error(OP, LocalStage::Render, e))?
+                .map_err(|e| io_error(OP, Stage::Render, e))?
                 .len();
             remaining = remaining
                 .checked_sub(size)
@@ -341,15 +384,10 @@ pub(super) async fn stage(
         })
         .await
         .map_err(|e| {
-            let diagnostic = e.local_media().cloned().unwrap_or_else(|| {
-                super::LocalMediaDiagnostic::new(
-                    LocalStage::Render,
-                    super::LocalIssue::InvalidMedia,
-                )
-            });
-            diagnostic
-                .error("render_video", format!("subtitle cue {ordinal}: {e}"))
-                .with_source(e)
+            cue_error(ordinal, e).at_input(crate::error::InputLocation::Cue {
+                layer: i,
+                cue: ordinal,
+            })
         })?;
         for (frame, (size, cost)) in changes {
             starts.push(frame);
@@ -391,7 +429,7 @@ async fn pad_track(
     bounds: (u32, u32),
 ) -> Result<(), MediaError> {
     let origin = anchor.position(canvas, bounds);
-    still_codec::blocking(OP, LocalStage::Render, Some(i), move || {
+    still_codec::blocking(OP, Stage::Render, Some(i), move || {
         let (w, h) = bounds;
         still_codec::buffer_limit(w, h, 4)?;
         let blank = dir.join("blank.png");
@@ -420,4 +458,59 @@ async fn pad_track(
     .await?
     .then_some(())
     .ok_or_else(|| invalid(OP, "subtitle scratch exceeds 512 MiB"))
+}
+
+/// Validate cue shaping before discarding a fully invisible track.
+pub(super) async fn validate_invisible(
+    layer: &Layer<'_>,
+    canvas: (u32, u32),
+    index: usize,
+) -> Result<(), MediaError> {
+    if let Content::Subtitles { style, cues } = layer.content {
+        for (ordinal, cue) in cues.iter().enumerate() {
+            super::text_layout::validate_caption(cue, style, canvas, index)
+                .await
+                .map_err(|e| {
+                    cue_error(ordinal, e).at_input(crate::error::InputLocation::Cue {
+                        layer: index,
+                        cue: ordinal,
+                    })
+                })?;
+        }
+    }
+    Ok(())
+}
+
+fn cue_error(ordinal: usize, e: MediaError) -> MediaError {
+    let diagnostic = e
+        .diagnostic()
+        .cloned()
+        .unwrap_or_else(|| super::Diagnostic::new(Stage::Render, super::Issue::InvalidMedia));
+    diagnostic
+        .error(
+            RenderVideo::OPERATION,
+            format!("subtitle cue {ordinal}: {e}"),
+        )
+        .with_source(e)
+}
+
+/// A selectable plain-text track borrowing the original timed cues.
+#[derive(Debug, Clone, Copy)]
+pub struct SubtitleTrack<'a> {
+    language: &'a str,
+    cues: &'a [TimedCue],
+}
+impl<'a> SubtitleTrack<'a> {
+    /// Constructs a track. Execution checks the lowercase three-letter tag and cue bounds.
+    pub fn new(language: &'a str, cues: &'a [TimedCue]) -> Self {
+        Self { language, cues }
+    }
+    /// Returns the language tag.
+    pub fn language(&self) -> &'a str {
+        self.language
+    }
+    /// Borrows all timed cues at their original precision.
+    pub fn cues(&self) -> &'a [TimedCue] {
+        self.cues
+    }
 }

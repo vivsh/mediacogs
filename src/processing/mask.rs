@@ -1,7 +1,10 @@
 //! Alpha coverage for fitted images and moving layers.
-use super::{ImageInput, Layer, LocalStage, image::invalid, still_codec};
+#[cfg(feature = "ffmpeg")]
+use super::image::invalid;
+use super::{ImageInput, Layer, Stage, still_codec};
 use crate::MediaError;
 use image::RgbaImage;
+#[cfg(feature = "ffmpeg")]
 use std::path::Path;
 /// Single coverage channel. Luminance uses full-range Rec. 709 weights.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -23,6 +26,7 @@ pub enum Mask<'a> {
         channel: MaskChannel,
     },
     /// A moving mask at the output cadence.
+    #[cfg(feature = "ffmpeg")]
     Video {
         /// Local path.
         path: &'a Path,
@@ -43,7 +47,8 @@ pub enum Mask<'a> {
 }
 impl<'a> Layer<'a> {
     /// Apply one mask to the fitted layer before blending.
-    pub fn with_mask(mut self, mask: Mask<'a>) -> Self {
+    #[must_use]
+    pub fn mask(mut self, mask: Mask<'a>) -> Self {
         self.mask = Some(mask);
         self
     }
@@ -60,6 +65,7 @@ pub(super) async fn apply(
             still_codec::mask(op, i, input, channel == MaskChannel::Alpha).await?,
             channel,
         )),
+        #[cfg(feature = "ffmpeg")]
         Mask::Video { .. } => {
             return Err(
                 invalid(op, "video masks require a moving timeline").with_local_input_index(i)
@@ -75,7 +81,7 @@ pub(super) async fn apply(
         } => Some((color, similarity, softness)),
         _ => None,
     };
-    still_codec::blocking(op, LocalStage::Render, Some(i), move || {
+    still_codec::blocking(op, Stage::Render, Some(i), move || {
         if let Some((source, channel)) = decoded {
             let gray = image::GrayImage::from_fn(source.width(), source.height(), |x, y| {
                 let [r, g, b, a] = source[(x, y)].0;

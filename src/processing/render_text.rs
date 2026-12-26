@@ -1,9 +1,9 @@
 #[cfg(feature = "ffmpeg")]
 use super::MediaProcessor;
 use super::{
-    Anchor, ExecuteLocal, Font, ImageEncoding, ImageOutput, ImageProcessor, Size,
-    client::{LocalRequest, private},
-    still, text_layout,
+    Anchor, Execute, Font, ImageProcessor, Size,
+    client::{Request, private},
+    text_layout,
 };
 use crate::{Canvas, MediaError};
 
@@ -87,6 +87,59 @@ impl Default for TextBox<'_> {
 }
 
 impl<'a> TextBox<'a> {
+    /// Returns the selected custom font, if any.
+    pub fn get_font(&self) -> Option<Font<'a>> {
+        self.font
+    }
+    /// Returns the specified font size, which may be relative to the parent.
+    pub fn get_font_size(&self) -> Size {
+        self.size
+    }
+    /// Returns the glyph fill color.
+    pub fn get_color(&self) -> [u8; 4] {
+        self.color
+    }
+    /// Returns the explicit font weight, if any.
+    pub fn get_weight(&self) -> Option<u16> {
+        self.weight
+    }
+    /// Returns the explicit font style, if any.
+    pub fn get_font_style(&self) -> Option<FontStyle> {
+        self.style
+    }
+    /// Returns the optional outer width and height.
+    pub fn bounds(&self) -> (Option<Size>, Option<Size>) {
+        (self.width, self.height)
+    }
+    /// Returns the alignment of lines inside the text box.
+    pub fn get_align(&self) -> Anchor {
+        self.alignment
+    }
+    /// Returns the line-height multiplier.
+    pub fn get_line_spacing(&self) -> f32 {
+        self.line_spacing
+    }
+    /// Returns extra spacing between letters in em.
+    pub fn get_letter_spacing_em(&self) -> f32 {
+        self.letter_spacing_em
+    }
+    /// Returns the horizontal and vertical padding in pixels.
+    pub fn get_padding(&self) -> (u32, u32) {
+        self.padding
+    }
+    /// Returns the selected overflow policy.
+    pub fn get_overflow(&self) -> TextOverflow {
+        self.overflow
+    }
+    /// Returns the outline color and width in pixels, if enabled.
+    pub fn get_outline(&self) -> Option<([u8; 4], u32)> {
+        self.outline.map(|outline| (outline.color, outline.width))
+    }
+    /// Returns the shadow color, pixel offset and blur radius, if enabled.
+    pub fn get_shadow(&self) -> Option<([u8; 4], (i32, i32), u32)> {
+        self.shadow
+            .map(|shadow| (shadow.color, shadow.offset, shadow.blur))
+    }
     /// Uses bundled fonts, white at 32 pixels, and transparent surroundings.
     pub fn tight() -> Self {
         Self::default()
@@ -106,64 +159,76 @@ impl<'a> TextBox<'a> {
         }
     }
     /// Insets the text and its effects from both edges of each axis.
-    pub fn with_padding(mut self, horizontal: u32, vertical: u32) -> Self {
+    #[must_use]
+    pub fn padding(mut self, horizontal: u32, vertical: u32) -> Self {
         self.padding = (horizontal, vertical);
         self
     }
     /// Controls overflow. The default rejects clipping.
-    pub fn with_overflow(mut self, overflow: TextOverflow) -> Self {
+    #[must_use]
+    pub fn overflow(mut self, overflow: TextOverflow) -> Self {
         self.overflow = overflow;
         self
     }
     /// Selects a custom font file or borrowed font bytes. Without explicit weight
     /// or style, the first matching face supplies its own defaults.
-    pub fn with_font(mut self, font: Font<'a>) -> Self {
+    #[must_use]
+    pub fn font(mut self, font: Font<'a>) -> Self {
         self.font = Some(font);
         self
     }
     /// Sets font size. Relative sizes require a resolved canvas.
-    pub fn with_font_size(mut self, size: impl Into<Size>) -> Self {
+    #[must_use]
+    pub fn font_size(mut self, size: impl Into<Size>) -> Self {
         self.size = size.into();
         self
     }
     /// Sets the RGBA glyph fill color. The outline and shadow retain their own opacity.
-    pub fn with_color(mut self, color: [u8; 4]) -> Self {
+    #[must_use]
+    pub fn color(mut self, color: [u8; 4]) -> Self {
         self.color = color;
         self
     }
     /// Selects a supported font weight from 1 through 1000.
-    pub fn with_weight(mut self, weight: u16) -> Self {
+    #[must_use]
+    pub fn weight(mut self, weight: u16) -> Self {
         self.weight = Some(weight);
         self
     }
     /// Selects a face style supported by the font.
-    pub fn with_font_style(mut self, style: FontStyle) -> Self {
+    #[must_use]
+    pub fn font_style(mut self, style: FontStyle) -> Self {
         self.style = Some(style);
         self
     }
     /// Aligns lines inside the layout.
-    pub fn with_alignment(mut self, alignment: Anchor) -> Self {
+    #[must_use]
+    pub fn align(mut self, alignment: Anchor) -> Self {
         self.alignment = alignment;
         self
     }
     /// Sets line height as a positive multiplier of font size.
-    pub fn with_line_spacing(mut self, multiplier: f32) -> Self {
+    #[must_use]
+    pub fn line_spacing(mut self, multiplier: f32) -> Self {
         self.line_spacing = multiplier;
         self
     }
     /// Sets glyph tracking in em.
-    pub fn with_letter_spacing_em(mut self, spacing: f32) -> Self {
+    #[must_use]
+    pub fn letter_spacing_em(mut self, spacing: f32) -> Self {
         self.letter_spacing_em = spacing;
         self
     }
     /// Draws a glyph outline, with a width of at most 32 pixels.
-    pub fn with_outline(mut self, color: [u8; 4], width: u32) -> Self {
+    #[must_use]
+    pub fn outline(mut self, color: [u8; 4], width: u32) -> Self {
         self.outline = Some(Outline { color, width });
         self
     }
 
     /// Offsets and blurs a shadow behind the glyphs. Blur is at most 32 pixels.
-    pub fn with_shadow(mut self, color: [u8; 4], offset: (i32, i32), blur: u32) -> Self {
+    #[must_use]
+    pub fn shadow(mut self, color: [u8; 4], offset: (i32, i32), blur: u32) -> Self {
         self.shadow = Some(Shadow {
             color,
             offset,
@@ -173,109 +238,68 @@ impl<'a> TextBox<'a> {
     }
 }
 
-/// Renders styled text to a verified new image file or replaces a caller-owned buffer.
-#[derive(Debug)]
-pub struct RenderText<'a> {
+/// Borrowed text and its reusable shaping and layout instructions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Text<'a> {
     text: &'a str,
-    output: ImageOutput<'a>,
     style: TextBox<'a>,
-    encoding: ImageEncoding,
 }
-impl<'a> RenderText<'a> {
-    /// Renders the text box onto transparency, defaulting to PNG.
-    pub fn new(style: TextBox<'a>, text: &'a str, output: impl Into<ImageOutput<'a>>) -> Self {
-        Self {
-            style,
-            text,
-            output: output.into(),
-            encoding: ImageEncoding::Png,
-        }
+impl<'a> Text<'a> {
+    /// Builds a text composition. Shaping and font checks happen during execution.
+    pub fn new(text: &'a str, style: TextBox<'a>) -> Self {
+        Self { text, style }
     }
-    /// Sets the output encoding. JPEG flattens transparency onto white.
-    pub fn with_encoding(mut self, encoding: ImageEncoding) -> Self {
-        self.encoding = encoding;
-        self
-    }
-    /// Borrows the exact layout supplied to this request.
-    pub fn layout(&self) -> &TextBox<'a> {
-        &self.style
-    }
-    /// Returns the requested output encoding.
-    pub fn encoding(&self) -> ImageEncoding {
-        self.encoding
-    }
-    /// Borrows the source text.
-    pub fn text(&self) -> &str {
+    /// Returns the source text.
+    pub fn text(&self) -> &'a str {
         self.text
     }
-    /// Borrows the publication target without transferring the output buffer.
-    pub fn output(&self) -> &ImageOutput<'a> {
-        &self.output
+    /// Returns the requested layout.
+    pub fn style(&self) -> TextBox<'a> {
+        self.style
     }
-    /// Consumes the request and returns its publication target.
-    pub fn into_output(self) -> ImageOutput<'a> {
-        self.output
-    }
-}
-
-impl private::Sealed for RenderText<'_> {}
-impl LocalRequest for RenderText<'_> {
-    type Output = ();
-}
-impl ExecuteLocal<RenderText<'_>> for ImageProcessor {
-    async fn execute(&self, request: RenderText<'_>) -> Result<(), MediaError> {
-        render(request).await
+    /// Measures the outer bounds using the same layout as rendering.
+    pub fn measure(&self) -> MeasureText<'_> {
+        MeasureText { text: self }
     }
 }
-#[cfg(feature = "ffmpeg")]
-impl ExecuteLocal<RenderText<'_>> for MediaProcessor {
-    async fn execute(&self, request: RenderText<'_>) -> Result<(), MediaError> {
-        render(request).await
+impl<'a> From<Text<'a>> for super::Layer<'a> {
+    fn from(text: Text<'a>) -> Self {
+        Self::new(super::layer::Content::Text(text))
     }
-}
-
-async fn render(req: RenderText<'_>) -> Result<(), MediaError> {
-    const OP: &str = "render_text";
-    still::validate_encoding(OP, req.encoding)?;
-    let picture = text_layout::prepare(req.text, req.style, None, OP, 0).await?;
-    let dimensions = picture.dimensions();
-    still::publish(OP, req.output, req.encoding, picture, dimensions).await
 }
 
 /// Measures the exact outer pixel canvas using the same shaping rules as rendering.
 #[derive(Debug)]
 pub struct MeasureText<'a> {
-    /// Box and decoration settings.
-    pub layout: TextBox<'a>,
-    /// Text to shape.
-    pub text: &'a str,
+    text: &'a Text<'a>,
 }
 impl<'a> MeasureText<'a> {
+    /// Borrows the text composition being measured.
+    pub fn composition(&self) -> &'a Text<'a> {
+        self.text
+    }
     /// Borrows the exact layout supplied to this request.
     pub fn layout(&self) -> &TextBox<'a> {
-        &self.layout
+        &self.text.style
     }
     /// Borrows the source text.
     pub fn text(&self) -> &str {
-        self.text
-    }
-    /// Measures an independent text box. Relative dimensions require a layer instead.
-    pub fn new(layout: TextBox<'a>, text: &'a str) -> Self {
-        Self { layout, text }
+        self.text.text
     }
 }
 impl private::Sealed for MeasureText<'_> {}
-impl LocalRequest for MeasureText<'_> {
+impl Request for MeasureText<'_> {
     type Output = Canvas;
+    const OPERATION: &'static str = "measure_text";
 }
-impl ExecuteLocal<MeasureText<'_>> for ImageProcessor {
+impl Execute<MeasureText<'_>> for ImageProcessor {
     async fn execute(&self, req: MeasureText<'_>) -> Result<Canvas, MediaError> {
-        text_layout::measure(req.text, req.layout).await
+        text_layout::measure(req.text.text, req.text.style).await
     }
 }
 #[cfg(feature = "ffmpeg")]
-impl ExecuteLocal<MeasureText<'_>> for MediaProcessor {
+impl Execute<MeasureText<'_>> for MediaProcessor {
     async fn execute(&self, req: MeasureText<'_>) -> Result<Canvas, MediaError> {
-        text_layout::measure(req.text, req.layout).await
+        text_layout::measure(req.text.text, req.text.style).await
     }
 }

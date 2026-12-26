@@ -1,7 +1,7 @@
 #[cfg(feature = "ffmpeg")]
 pub(super) use super::probe_tools::*;
 use super::{
-    client::{LocalRequest, private},
+    client::{Request, private},
     diagnostic::*,
 };
 use crate::{Canvas, MediaError};
@@ -125,37 +125,53 @@ pub enum MediaProfile {
 #[non_exhaustive]
 pub struct ProbeMedia<'a> {
     /// Local input file.
-    pub input: &'a Path,
+    pub(super) input: &'a Path,
 }
 impl<'a> ProbeMedia<'a> {
+    /// Returns the requested input.
+    pub fn input(&self) -> &'a Path {
+        self.input
+    }
+
     /// Constructs the required inputs for ProbeMedia.
     pub fn new(input: &'a Path) -> Self {
         Self { input }
     }
 }
 impl private::Sealed for ProbeMedia<'_> {}
-impl LocalRequest for ProbeMedia<'_> {
+impl Request for ProbeMedia<'_> {
     type Output = MediaInfo;
+    const OPERATION: &'static str = "probe_media";
 }
 /// Fully decodes a local file against a media profile.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ValidateMedia<'a> {
     /// Local input file.
-    pub input: &'a Path,
+    pub(super) input: &'a Path,
     /// Expected media profile.
-    pub expected: MediaProfile,
+    pub(super) expected: MediaProfile,
 }
 impl<'a> ValidateMedia<'a> {
+    /// Returns the requested input.
+    pub fn input(&self) -> &'a Path {
+        self.input
+    }
+    /// Returns the requested expected.
+    pub fn expected(&self) -> MediaProfile {
+        self.expected
+    }
+
     /// Constructs the required inputs for ValidateMedia.
     pub fn new(input: &'a Path, expected: MediaProfile) -> Self {
         Self { input, expected }
     }
 }
 impl private::Sealed for ValidateMedia<'_> {}
-impl LocalRequest for ValidateMedia<'_> {
+impl Request for ValidateMedia<'_> {
     type Output = ();
+    const OPERATION: &'static str = "validate_media";
 }
 pub(super) fn bad(op: &'static str, msg: &str) -> MediaError {
-    LocalMediaDiagnostic::new(LocalStage::Probe, LocalIssue::MalformedProbe).error(op, msg)
+    Diagnostic::new(Stage::Probe, Issue::MalformedProbe).error(op, msg)
 }

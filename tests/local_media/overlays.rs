@@ -1,5 +1,5 @@
 use super::*;
-use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+use ::image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use std::io::Cursor;
 
 fn png(picture: RgbaImage) -> Vec<u8> {
@@ -29,17 +29,19 @@ async fn anchors_and_relative_image_size_use_the_final_canvas() {
         let mut out = Vec::new();
         ImageProcessor::new()
             .execute(
-                RenderImage::new(&base, &mut out)
-                    .with_fit(Fit::new(Canvas::exact(16, 8), Framing::Contain))
-                    .with_layer(
+                mediacogs::Image::open(&base)
+                    .fit(Fit::new(Canvas::new(16, 8), Framing::Contain))
+                    .layer(
                         Layer::image(&logo)
-                            .at(anchor)
-                            .with_width(Size::percent_of_width(25.0)),
-                    ),
+                            .anchor(anchor)
+                            .sizing(mediacogs::layer::Sizing::Width(Size::width_percent(25.0))),
+                    )
+                    .png()
+                    .to_buffer(&mut out),
             )
             .await
             .unwrap();
-        let rendered = image::load_from_memory(&out).unwrap().into_rgba8();
+        let rendered = ::image::load_from_memory(&out).unwrap().into_rgba8();
         assert_eq!(rendered.dimensions(), (16, 8));
         for (px, py, color) in rendered.enumerate_pixels() {
             let inside = (x..x + 4).contains(&px) && (y..y + 2).contains(&py);
@@ -60,19 +62,24 @@ async fn hindi_text_shapes_and_scales_with_the_canvas() {
     let base = png(RgbaImage::new(240, 80));
     let large = png(RgbaImage::new(480, 160));
     let layout = TextBox::tight()
-        .with_font_size(Size::percent_of_height(40.0))
-        .with_color([34, 56, 210, 180]);
+        .font_size(Size::height_percent(40.0))
+        .color([34, 56, 210, 180]);
     let title = |layout| {
-        Layer::text(layout, text)
-            .at(Anchor::BottomCenter)
+        Layer::text(text, layout)
+            .anchor(Anchor::BottomCenter)
             .offset(0, -3)
     };
     let mut bytes = Vec::new();
     ImageProcessor::new()
-        .execute(RenderImage::new(&base, &mut bytes).with_layer(title(layout)))
+        .execute(
+            mediacogs::Image::open(&base)
+                .layer(title(layout))
+                .png()
+                .to_buffer(&mut bytes),
+        )
         .await
         .unwrap();
-    let rendered = image::load_from_memory(&bytes).unwrap().into_rgba8();
+    let rendered = ::image::load_from_memory(&bytes).unwrap().into_rgba8();
     let spans = |raster: &RgbaImage| {
         let ink: Vec<_> = raster
             .enumerate_pixels()
@@ -98,19 +105,24 @@ async fn hindi_text_shapes_and_scales_with_the_canvas() {
     let (small_w, small_h) = spans(&rendered);
     ImageProcessor::new()
         .execute(
-            RenderImage::new(&base, &dst).with_layer(title(layout.with_font(Font::file(&font)))),
+            mediacogs::Image::open(&base)
+                .layer(title(layout.font(Font::file(&font))))
+                .png()
+                .to_file(&dst),
         )
         .await
         .unwrap();
-    assert_eq!(image::open(dst).unwrap().into_rgba8(), rendered);
+    assert_eq!(::image::open(dst).unwrap().into_rgba8(), rendered);
     ImageProcessor::new()
         .execute(
-            RenderImage::new(&large, &mut bytes)
-                .with_layer(title(layout.with_font(Font::bytes(&font_bytes)))),
+            mediacogs::Image::open(&large)
+                .layer(title(layout.font(Font::bytes(&font_bytes))))
+                .png()
+                .to_buffer(&mut bytes),
         )
         .await
         .unwrap();
-    let (w, h) = spans(&image::load_from_memory(&bytes).unwrap().into_rgba8());
+    let (w, h) = spans(&::image::load_from_memory(&bytes).unwrap().into_rgba8());
     assert!((i64::from(w) - 2 * i64::from(small_w)).abs() <= 4);
     assert!((i64::from(h) - 2 * i64::from(small_h)).abs() <= 4);
 }
@@ -122,13 +134,15 @@ async fn missing_glyph_keeps_the_destination() {
     let mut output = vec![42];
     let error = ImageProcessor::new()
         .execute(
-            RenderImage::new(&base, &mut output)
-                .with_layer(Layer::text(TextBox::tight(), "OK"))
-                .with_layer(Layer::text(TextBox::tight(), "漢")),
+            mediacogs::Image::open(&base)
+                .layer(Layer::text("OK", TextBox::tight()))
+                .layer(Layer::text("漢", TextBox::tight()))
+                .png()
+                .to_buffer(&mut output),
         )
         .await
         .unwrap_err();
-    assert_eq!(error.local_media().unwrap().input_index, Some(2));
+    assert_eq!(error.diagnostic().unwrap().input_index, Some(2));
     assert!(error.to_string().contains("missing a glyph"), "{error}");
     assert_eq!(output, [42]);
 }
@@ -159,29 +173,32 @@ async fn video_overlays_follow_zero_based_output_frames() {
     let logo = png(RgbaImage::from_pixel(1, 1, Rgba([0, 255, 0, 255])));
     let cover = png(RgbaImage::from_pixel(1, 1, Rgba([255, 0, 0, 255])));
     let output = dir.path().join("output.mp4");
-    let media = MediaProcessorOptions::default().create().await.unwrap();
+    let media = mediacogs::MediaProcessor::system().await.unwrap();
     fn corner(color: &[u8]) -> Layer<'_> {
         Layer::image(color)
-            .at(Anchor::BottomRight)
+            .anchor(Anchor::BottomRight)
             .offset(-3, -3)
-            .with_width(Size::percent_of_short_edge(25.0))
+            .sizing(mediacogs::layer::Sizing::Width(Size::short_edge_percent(
+                25.0,
+            )))
     }
     // Two four-frame clips. Keep the logo visible but replace it on frames 0 and 1.
     media
         .execute(
-            RenderVideo::new([clip.as_path(), clip.as_path()], &output)
-                .with_audio(mediacogs::VideoAudio::Silent)
-                .with_layer(corner(&logo))
-                .with_layer(corner(&cover).during(0..2))
-                .with_layer(
+            mediacogs::Video::from_iter([clip.as_path(), clip.as_path()])
+                .clip_audio(mediacogs::video::ClipAudio::Muted)
+                .layer(corner(&logo))
+                .layer(corner(&cover).during(0..2))
+                .layer(
                     Layer::text(
-                        TextBox::tight().with_font_size(Size::percent_of_height(25.0)),
                         "प्रथम दृश्य",
+                        TextBox::tight().font_size(Size::height_percent(25.0)),
                     )
-                    .at(Anchor::TopCenter)
+                    .anchor(Anchor::TopCenter)
                     .offset(0, 3)
                     .during(3..5),
-                ),
+                )
+                .mp4(&output),
         )
         .await
         .unwrap();
@@ -230,7 +247,9 @@ async fn overlay_flips_and_quarter_turns_preserve_pixels() {
     let logo = png(RgbaImage::from_fn(2, 3, |x, y| {
         Rgba([(2 * y + x + 1) as u8, 0, 0, 255])
     }));
-    let overlay = Layer::image(&logo).at(Anchor::BottomRight).offset(-1, -1);
+    let overlay = Layer::image(&logo)
+        .anchor(Anchor::BottomRight)
+        .offset(-1, -1);
     for (layer, width, height, expected) in [
         (overlay.clone().flip_horizontal(), 2, 3, [2, 1, 4, 3, 6, 5]),
         (overlay.clone().flip_vertical(), 2, 3, [5, 6, 3, 4, 1, 2]),
@@ -258,10 +277,15 @@ async fn overlay_flips_and_quarter_turns_preserve_pixels() {
     ] {
         let mut out = Vec::new();
         ImageProcessor::new()
-            .execute(RenderImage::new(&base, &mut out).with_layer(layer))
+            .execute(
+                mediacogs::Image::open(&base)
+                    .layer(layer)
+                    .png()
+                    .to_buffer(&mut out),
+            )
             .await
             .unwrap();
-        let rendered = image::load_from_memory(&out).unwrap().into_rgba8();
+        let rendered = ::image::load_from_memory(&out).unwrap().into_rgba8();
         let (left, top) = (7 - width, 6 - height);
         for (x, y, pixel) in rendered.enumerate_pixels() {
             let inside = (left..7).contains(&x) && (top..6).contains(&y);
@@ -289,12 +313,14 @@ async fn overlay_shear_and_fractional_rotation_preserve_alpha() {
     ] {
         ImageProcessor::new()
             .execute(
-                RenderImage::new(&base, &mut out)
-                    .with_layer(Layer::image(&red).shear_degrees(angles.0, angles.1)),
+                mediacogs::Image::open(&base)
+                    .layer(Layer::image(&red).shear_degrees(angles.0, angles.1))
+                    .png()
+                    .to_buffer(&mut out),
             )
             .await
             .unwrap();
-        let moved = image::load_from_memory(&out).unwrap().into_rgba8();
+        let moved = ::image::load_from_memory(&out).unwrap().into_rgba8();
         assert_eq!(moved[top_left], Rgba([255, 0, 0, 255]));
         assert_eq!(moved[bottom_right], Rgba([255, 0, 0, 255]));
         assert_eq!(moved[outside], Rgba([0; 4]));
@@ -309,15 +335,18 @@ async fn overlay_shear_and_fractional_rotation_preserve_alpha() {
     }));
     ImageProcessor::new()
         .execute(
-            RenderImage::new(&base, &mut out).with_layer(
-                Layer::image(&masked)
-                    .rotate_degrees(45.0)
-                    .at(Anchor::BottomRight),
-            ),
+            mediacogs::Image::open(&base)
+                .layer(
+                    Layer::image(&masked)
+                        .rotate_degrees(45.0)
+                        .anchor(Anchor::BottomRight),
+                )
+                .png()
+                .to_buffer(&mut out),
         )
         .await
         .unwrap();
-    let moved = image::load_from_memory(&out).unwrap().into_rgba8();
+    let moved = ::image::load_from_memory(&out).unwrap().into_rgba8();
     assert!(moved.pixels().any(|p| p[3] > 0 && p[3] < 255));
     assert!(moved.pixels().any(|p| p[3] == 255));
     for (x, y, pixel) in moved.enumerate_pixels().filter(|(_, _, p)| p[3] != 0) {
@@ -337,31 +366,33 @@ async fn invalid_overlay_transforms_keep_the_destination() {
     for (bad, issue) in [
         (
             layer.clone().rotate_degrees(f64::NAN),
-            LocalIssue::InvalidRequest,
+            Issue::InvalidRequest,
         ),
         (
             layer.clone().shear_degrees(90.0, 0.0),
-            LocalIssue::InvalidRequest,
+            Issue::InvalidRequest,
         ),
         (
             layer.clone().shear_degrees(45.0, 45.0),
-            LocalIssue::InvalidRequest,
+            Issue::InvalidRequest,
         ),
         (
             layer.clone().shear_degrees(89.99999999, 0.0),
-            LocalIssue::OutputLimit,
+            Issue::OutputLimit,
         ),
     ] {
         let mut out = vec![42];
         let error = ImageProcessor::new()
             .execute(
-                RenderImage::new(&base, &mut out)
-                    .with_layer(layer.clone())
-                    .with_layer(bad),
+                mediacogs::Image::open(&base)
+                    .layer(layer.clone())
+                    .layer(bad)
+                    .png()
+                    .to_buffer(&mut out),
             )
             .await
             .unwrap_err();
-        let diagnostic = error.local_media().unwrap();
+        let diagnostic = error.diagnostic().unwrap();
         assert_eq!(diagnostic.input_index, Some(2));
         assert_eq!(diagnostic.issue, issue);
         assert_eq!(out, [42]);
@@ -400,20 +431,20 @@ async fn real_video_overlay_applies_flip_shear_and_rotation() {
         }
     }));
     let layer = Layer::image(&logo)
-        .at(Anchor::BottomRight)
+        .anchor(Anchor::BottomRight)
         .offset(-4, -4)
         .rotate_degrees(90.0)
         .shear_degrees(45.0, 0.0)
         .flip_horizontal();
     let output = dir.path().join("output.mp4");
-    MediaProcessorOptions::default()
-        .create()
+    mediacogs::MediaProcessor::system()
         .await
         .unwrap()
         .execute(
-            RenderVideo::new([clip.as_path()], &output)
-                .with_audio(mediacogs::VideoAudio::Silent)
-                .with_layer(layer.during(1..3)),
+            mediacogs::Video::from_iter([clip.as_path()])
+                .clip_audio(mediacogs::video::ClipAudio::Muted)
+                .layer(layer.during(1..3))
+                .mp4(&output),
         )
         .await
         .unwrap();

@@ -1,5 +1,5 @@
 use super::{
-    Framing, ImageInput, LocalStage, MediaProcessor, Rect,
+    Framing, ImageInput, MediaProcessor, Rect, Stage,
     image::{invalid, size},
     render_video::OP,
     still, still_codec, video,
@@ -65,15 +65,11 @@ pub(super) async fn stage(
 ) -> Result<(PathBuf, Canvas, String), MediaError> {
     let pixels = still::decode_source(Some(r), input, index, OP).await?;
     let (w, h) = pixels.dimensions();
-    let canvas = target.0.unwrap_or_else(|| {
-        crops.map_or(Canvas::exact(w, h), |(start, _)| {
-            Canvas::exact(start.width, start.height)
-        })
-    });
+    let canvas = target.0.unwrap_or_else(|| Canvas::new(w, h));
     let camera = camera(crops, (w, h), canvas, frames, target.1, target.2)?;
     let source = output.with_file_name(format!("still-{index}.png"));
     let file = source.clone();
-    still_codec::blocking(OP, LocalStage::Render, Some(index), move || {
+    still_codec::blocking(OP, Stage::Render, Some(index), move || {
         if target.2 {
             return pixels.save_with_format(file, image::ImageFormat::Png);
         }

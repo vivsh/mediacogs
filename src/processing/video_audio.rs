@@ -1,5 +1,5 @@
 use super::{
-    MediaInfo, RenderVideo, VideoAudio,
+    ClipAudio, MediaInfo, RenderVideo,
     image::invalid,
     probe::AUDIO,
     render_video::OP,
@@ -25,7 +25,7 @@ fn embedded(
     timeline: &Timeline,
     req: &RenderVideo<'_>,
 ) -> Result<(), MediaError> {
-    let fps = req.fps;
+    let fps = req.video.fps;
     let mut end = 0;
     for (i, &frames) in timeline.lengths.iter().enumerate() {
         let overlap = if i == 0 { 0 } else { timeline.overlaps[i - 1] };
@@ -37,7 +37,8 @@ fn embedded(
         if length == 0 || (overlap != 0 && (cross == 0 || cross > i32::MAX as u64)) {
             return Err(
                 invalid(OP, "clip or transition exceeds audio filter limits")
-                    .with_local_input_index(i),
+                    .with_local_input_index(i)
+                    .at_input(crate::error::InputLocation::Clip(i)),
             );
         }
         graph.push(';');
@@ -58,14 +59,13 @@ fn embedded(
                 ));
             }
             graph.push_str("apad,");
-            if let (super::Clip::Video { playback, .. }, Some((range, _))) =
-                (&req.clips[i], &timeline.sources[i])
+            if let (super::Clip::Video(super::VideoClip { playback, .. }), Some((range, _))) =
+                (&req.video.sequence[i].1, &timeline.sources[i])
             {
-                graph.push_str(
-                    &playback
-                        .sound(i, range, length, fps)
-                        .map_err(|e| e.with_local_input_index(i))?,
-                );
+                graph.push_str(&playback.sound(i, range, length, fps).map_err(|e| {
+                    e.with_local_input_index(i)
+                        .at_input(crate::error::InputLocation::Clip(i))
+                })?);
             }
         } else {
             graph.push_str("anullsrc=r=48000:cl=stereo,aformat=sample_fmts=fltp,");
@@ -84,11 +84,11 @@ fn embedded(
     graph.push_str(&format!(";[join{}]", timeline.clip_count() - 1));
     Ok(())
 }
-pub(super) fn has_base(audio: VideoAudio<'_>, infos: &[Option<MediaInfo>]) -> bool {
+pub(super) fn has_base(audio: ClipAudio<'_>, infos: &[Option<MediaInfo>]) -> bool {
     match audio {
-        VideoAudio::Silent => false,
-        VideoAudio::Replace(_) => true,
-        VideoAudio::Embedded => infos.iter().flatten().any(|m| m.audio().is_some()),
+        ClipAudio::Muted => false,
+        ClipAudio::Replace(_) => true,
+        ClipAudio::Embedded => infos.iter().flatten().any(|m| m.audio().is_some()),
     }
 }
 /// Align the base audio and mix independent placements against the finished picture.
@@ -100,20 +100,22 @@ pub(super) async fn append(
     cmd: &mut Command,
     graph: &mut String,
 ) -> Result<(usize, bool), MediaError> {
-    let base = has_base(req.audio, infos);
-    if !base && req.audio_mix.is_none() {
+    let base = has_base(req.primary_audio(), infos);
+    if !base && req.soundtrack().is_none() {
         return Ok((timeline.clip_count(), false));
     }
     let mut input = timeline.clip_count();
-    match req.audio {
-        VideoAudio::Embedded if base => embedded(graph, infos, timeline, req)?,
-        VideoAudio::Replace(path) => {
-            tools::input(cmd, AUDIO, path, OP)
-                .map_err(|e| e.with_local_input_index(req.clips.len()))?;
+    match req.primary_audio() {
+        ClipAudio::Embedded if base => embedded(graph, infos, timeline, req)?,
+        ClipAudio::Replace(path) => {
+            tools::input(cmd, AUDIO, path, OP).map_err(|e| {
+                e.with_local_input_index(req.video.sequence.len())
+                    .at_input(crate::error::InputLocation::ReplacementAudio)
+            })?;
             // A standalone track has its own sample clock. Bound padding by
             // picture time without routing its channels through the stereo mixer.
-            if req.audio_mix.is_none() {
-                let fps = u128::from(req.fps);
+            if req.soundtrack().is_none() {
+                let fps = u128::from(req.video.fps);
                 let duration_us = (u128::from(timeline.frames) * 1_000_000 + fps / 2) / fps;
                 if duration_us == 0 || duration_us > i64::MAX as u128 {
                     return Err(invalid(
@@ -131,23 +133,23 @@ pub(super) async fn append(
         }
         _ => {}
     }
-    let total = samples(timeline.frames, req.fps)?;
+    let total = samples(timeline.frames, req.video.fps)?;
     if base {
-        let label = if req.audio_mix.is_none() {
+        let label = if req.soundtrack().is_none() {
             "soundtrack"
         } else {
             "baseaudio"
         };
         graph.push_str(&format!("atrim=end_sample={total}[{label}]"));
     }
-    if let Some(mix) = req.audio_mix {
+    if let Some(mix) = req.soundtrack() {
         input = super::render_audio::append(
             r,
             OP,
             mix,
             (cmd, graph),
             input,
-            req.clips.len() - timeline.clip_count(),
+            req.video.sequence.len() - timeline.clip_count(),
             Some((total, base)),
         )
         .await?;

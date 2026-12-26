@@ -1,6 +1,6 @@
 //! Streaming RGB composition on the existing output picture clock.
 use super::{
-    Framing, Layer, LocalStage, Mask, MaskChannel, MediaProcessor, Rect, Tool,
+    Framing, Layer, Mask, MaskChannel, MediaProcessor, Rect, Stage, Tool,
     image::{invalid, size},
     layer::{self, Content},
     still, still_codec,
@@ -49,7 +49,7 @@ pub(super) async fn picture(
     ]);
     tools::input(&mut cmd, tools::VIDEO, path, op)?;
     let report = runner
-        .run(op, LocalStage::Probe, Tool::Ffprobe, cmd, 16384)
+        .run(op, Stage::Probe, Tool::Ffprobe, cmd, 16384)
         .await?;
     let parsed: Streams = serde_json::from_slice(&report).map_err(|e| {
         super::probe::bad(op, "invalid layer picture metadata").with_source(MediaError::new(
@@ -115,13 +115,51 @@ fn deferred_mask<'a>(layer: &Layer<'a>) -> Option<Mask<'a>> {
     })
 }
 
+/// Validate constraints independent of decoded geometry and frame counts.
+pub(super) fn validate_structure(
+    layers: &[Layer<'_>],
+    first: Option<usize>,
+    op: &'static str,
+) -> Result<(), MediaError> {
+    for (index, layer) in layers.iter().enumerate() {
+        let indexed = |error: MediaError| {
+            let error = error.at_input(crate::error::InputLocation::Layer(index));
+            if let Some(first) = first {
+                error.with_local_input_index(first + index)
+            } else {
+                error
+            }
+        };
+        let error = |message| indexed(invalid(op, message));
+        layer.validate().map_err(error)?;
+        super::subtitles::validate_structure(layer, index).map_err(indexed)?;
+        if let Some(range) = &layer.range
+            && (range.is_empty() || layer.fade_in.max(layer.fade_out) > range.end - range.start)
+        {
+            return Err(error(
+                "layer range or fades exceed the active output interval",
+            ));
+        }
+        let mask = deferred_mask(layer);
+        if (layer.motion.is_some() || mask.is_some()) && layer.blend.filter().is_some() {
+            return Err(error("dynamic layer geometry requires normal blend"));
+        }
+        if (mask.is_some() || matches!(layer.content, Content::Video { .. }))
+            && layer.transform.shear != (0., 0.)
+        {
+            return Err(error("moving video layers and masks do not support shear"));
+        }
+    }
+    Ok(())
+}
+
 fn validate_layer(
     layer: &Layer<'_>,
     total: u32,
     canvas: (u32, u32),
+    index: usize,
     op: &'static str,
 ) -> Result<Range<u32>, MediaError> {
-    layer.validate().map_err(|m| invalid(op, m))?;
     let range = layer.range.clone().unwrap_or(0..total);
     if range.is_empty()
         || range.end > total
@@ -133,21 +171,9 @@ fn validate_layer(
         ));
     }
     let len = range.end - range.start;
-    super::subtitles::validate(layer, canvas, len)?;
+    super::subtitles::validate_bounds(layer, canvas, len, index)?;
     if let Some(motion) = layer.motion {
         motion.validate(len)?;
-    }
-    let mask = deferred_mask(layer);
-    if (layer.motion.is_some() || mask.is_some()) && layer.blend.filter().is_some() {
-        return Err(invalid(op, "dynamic layer geometry requires normal blend"));
-    }
-    if (mask.is_some() || matches!(layer.content, Content::Video { .. }))
-        && layer.transform.shear != (0., 0.)
-    {
-        return Err(invalid(
-            op,
-            "moving video layers and masks do not support shear",
-        ));
     }
     Ok(range)
 }
@@ -158,7 +184,7 @@ pub(super) async fn append(
     (cmd, graph): (&mut Command, &mut String),
     staging: &Path,
     target: Target,
-    layers: Vec<Layer<'_>>,
+    layers: &[Layer<'_>],
 ) -> Result<String, MediaError> {
     let fps = target.fps;
     if layers.is_empty() {
@@ -170,26 +196,33 @@ pub(super) async fn append(
     let mut picture = "picture".to_owned();
     let mut next_input = target.first_input;
     let (mut moving, mut blending) = (false, false);
-    for (i, layer) in layers.into_iter().enumerate() {
+    for (i, layer) in layers.iter().enumerate() {
         let input = target.first_input + target.omitted_inputs + i;
-        let indexed = |e: MediaError| e.with_local_input_index(input);
-        let range = validate_layer(&layer, total, target.dimensions, op).map_err(indexed)?;
+        let indexed = |e: MediaError| {
+            e.with_local_input_index(input)
+                .at_input(crate::error::InputLocation::Layer(i))
+        };
+        let range = validate_layer(layer, total, target.dimensions, i, op).map_err(indexed)?;
         let len = range.end - range.start;
         let repeat = !layer.needs_clock();
-        let captions = matches!(layer.content, Content::Subtitles(..));
+        let captions = matches!(layer.content, Content::Subtitles { .. });
         let fades = (layer.fade_in, layer.fade_out);
         let mode = layer.blend.filter();
         let motion = layer.motion;
-        let mask = deferred_mask(&layer);
-        let mut layer = layer;
+        let mask = deferred_mask(layer);
         // Mask coordinates refer to the fitted box. Rotate or flip the combined
         // raster only once, after coverage has been applied.
         let (anchor, offset) = layer.anchor_offset();
         let transform = layer.transform;
-        if mask.is_some() {
-            layer.mask = None;
-            layer.transform = Default::default();
-        }
+        let mut scratch;
+        let layer = if mask.is_some() {
+            scratch = layer.clone();
+            scratch.mask = None;
+            scratch.transform = Default::default();
+            &scratch
+        } else {
+            layer
+        };
         let full = motion.is_some() || mask.is_some();
         let Some(mut prepared) =
             prepare_layer(runner, staging, &target, layer, (i, input), len, full)
@@ -229,7 +262,7 @@ pub(super) async fn append(
                 (active, fps, len),
             )
             .await
-            .map_err(indexed)?;
+            .map_err(|e| indexed(e.at_input(crate::error::InputLocation::Mask(i))))?;
             next_input += usize::from(result);
             if !transform.is_identity() {
                 filters.push_str(",premultiply=inplace=1");
@@ -354,7 +387,7 @@ async fn prepare_layer(
     runner: &MediaProcessor,
     staging: &Path,
     target: &Target,
-    layer: Layer<'_>,
+    layer: &Layer<'_>,
     (index, input): (usize, usize),
     active: u32,
     full: bool,
@@ -364,12 +397,13 @@ async fn prepare_layer(
     let invisible = layer.opacity == 0.
         || (active == 1 && (layer.fade_in > 0 || layer.fade_out > 0))
         || (active == 2 && layer.fade_in > 0 && layer.fade_out > 0);
-    if matches!(layer.content, Content::Subtitles(..)) {
+    if matches!(layer.content, Content::Subtitles { .. }) {
         if invisible {
+            super::subtitles::validate_invisible(layer, target.dimensions, index).await?;
             return Ok(None);
         }
         let (path, mut filters, size) =
-            super::subtitles::stage(&layer, staging, index, target.dimensions, active, fps).await?;
+            super::subtitles::stage(layer, staging, index, target.dimensions, active, fps).await?;
         let origin = layer.placement(target.dimensions, size);
         let Some((destination, (x, y))) = region(size, origin, target.dimensions, full) else {
             return Ok(None);
@@ -388,8 +422,11 @@ async fn prepare_layer(
             destination,
         }));
     }
-    let offset_frames = layer.offset_frames;
-    let Content::Video { path } = layer.content else {
+    let Content::Video {
+        path,
+        offset_frames,
+    } = layer.content
+    else {
         let still = layer::prepare(Some(runner), layer, target.dimensions, op, input).await?;
         let origin = (still.x, still.y);
         let Some((destination, (x, y))) =
@@ -424,7 +461,7 @@ async fn prepare_layer(
             ),
         ));
     }
-    let (geometry, raster) = moving_geometry(op, &layer, p.display(op)?, target.dimensions)?;
+    let (geometry, raster) = moving_geometry(op, layer, p.display(op)?, target.dimensions)?;
     let origin = layer.placement(target.dimensions, raster);
     let Some((destination, (x, y))) = region(raster, origin, target.dimensions, full) else {
         return Ok(None);
@@ -474,7 +511,7 @@ fn moving_geometry(
             ((w, h), graph)
         }
         None => {
-            let (w, h) = match layer.width {
+            let (w, h) = match layer.width() {
                 Some(width) => {
                     let w = width
                         .resolve(canvas, 4096)
@@ -487,7 +524,7 @@ fn moving_geometry(
         }
     };
     still_codec::buffer_limit(w, h, 16)
-        .map_err(|e| still_codec::failure(op, LocalStage::Validation, None, e))?;
+        .map_err(|e| still_codec::failure(op, Stage::Validation, None, e))?;
     filters.push_str(",setsar=1");
     let r = layer.radius;
     if r > w.min(h) / 2 {
@@ -542,7 +579,7 @@ fn transform_filters(
         }
     }
     still_codec::buffer_limit(w, h, 16)
-        .map_err(|e| still_codec::failure(op, LocalStage::Validation, None, e))?;
+        .map_err(|e| still_codec::failure(op, Stage::Validation, None, e))?;
     Ok((w, h))
 }
 
@@ -580,7 +617,7 @@ async fn stage(
 ) -> Result<std::path::PathBuf, MediaError> {
     let path = staging.with_file_name(format!("layer-{index}.png"));
     let file = path.clone();
-    still_codec::blocking(op, LocalStage::Render, Some(input), move || {
+    still_codec::blocking(op, Stage::Render, Some(input), move || {
         layer.pixels.save_with_format(file, image::ImageFormat::Png)
     })
     .await?;

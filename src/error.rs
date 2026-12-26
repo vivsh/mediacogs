@@ -1,5 +1,7 @@
 //! Compact, operation-owned diagnostics.
-use crate::{LocalMediaDiagnostic, redact};
+pub use crate::body::DiagnosticExcerpt;
+pub use crate::processing::{Diagnostic, InputLocation, Issue, Stage, Tool};
+use crate::redact;
 
 /// Stable classification independent of the codec or tool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9,16 +11,51 @@ pub enum ErrorKind {
     Validation,
     /// Required tool or filter unavailable.
     UnsupportedCapability,
-    /// Media or tool result failed validation.
-    InvalidResponse,
+    /// Decoded or rendered data failed the media contract.
+    InvalidMedia,
+    /// A required external tool failed to execute the operation.
+    ToolFailure,
+    /// A downloaded or installed package failed verification.
+    InvalidPackage,
+    /// Native filesystem or runtime I/O failure.
+    Io,
     /// Malformed metadata.
     Deserialize,
     /// Failure to retrieve a pinned package over HTTPS.
     Transport,
     /// A bounded resource was exceeded.
     OutputLimitReached,
-    /// Other filesystem or runtime error.
+    /// Failure without a more specific classification.
     Other,
+}
+/// What this operation can establish about its destination after a failure.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Publication {
+    /// The operation has no destination, or the adapter supplied no publication evidence.
+    #[default]
+    NotApplicable,
+    /// This attempt did not publish a result.
+    NotCommitted,
+    /// The result was published before a subsequent failure.
+    Committed,
+    /// The commit outcome could not be established. Inspect the destination before retrying.
+    Unknown,
+}
+impl Publication {
+    pub(crate) fn from_commit_error(error: &std::io::Error) -> Self {
+        use std::io::ErrorKind;
+        match error.kind() {
+            ErrorKind::AlreadyExists
+            | ErrorKind::NotFound
+            | ErrorKind::NotADirectory
+            | ErrorKind::PermissionDenied
+            | ErrorKind::InvalidInput
+            | ErrorKind::Unsupported
+            | ErrorKind::CrossesDevices
+            | ErrorKind::ReadOnlyFilesystem => Self::NotCommitted,
+            _ => Self::Unknown,
+        }
+    }
 }
 /// Diagnostic with an explicit primary and cleanup cause chain.
 #[derive(Clone, Debug, thiserror::Error)]
@@ -32,7 +69,8 @@ struct MediaErrorInner {
     kind: ErrorKind,
     message: String,
     operation: Option<&'static str>,
-    local: Option<LocalMediaDiagnostic>,
+    publication: Publication,
+    diagnostic: Option<Diagnostic>,
     #[source]
     source: Option<MediaError>,
 }
@@ -44,7 +82,8 @@ impl MediaError {
                 kind,
                 message: redact::text(&message.into(), &[]),
                 operation: None,
-                local: None,
+                publication: Publication::NotApplicable,
+                diagnostic: None,
                 source: None,
             }),
         }
@@ -57,6 +96,7 @@ impl MediaError {
     }
 
     /// Appends a cause without discarding any existing cause chain.
+    #[must_use]
     pub fn with_source(mut self, source: MediaError) -> Self {
         let mut tail = &mut self.inner.source;
         while let Some(node) = tail {
@@ -67,30 +107,57 @@ impl MediaError {
     }
 
     /// Attaches local tool evidence, preserving any previous operation and its causes.
-    pub fn with_local_media(
+    pub fn with_diagnostic(
         mut self,
         operation: &'static str,
-        diagnostic: crate::processing::LocalMediaDiagnostic,
+        diagnostic: crate::processing::Diagnostic,
     ) -> Self {
         if self.inner.operation.is_some() {
             self = Self::new(self.kind(), "local media operation failed").with_source(self);
         }
         self.inner.operation = Some(operation);
-        self.inner.local = Some(diagnostic);
+        self.inner.diagnostic = Some(diagnostic);
         self
     }
 
     /// Identifies the caller's input when a tool processes one source of a multi-input operation.
     pub(crate) fn with_local_input_index(mut self, index: usize) -> Self {
-        if let Some(diagnostic) = self.inner.local.as_mut() {
+        if let Some(diagnostic) = self.inner.diagnostic.as_mut() {
             diagnostic.input_index = Some(index);
         }
         self
     }
 
     /// Borrows local media evidence for this level of the error chain.
-    pub fn local_media(&self) -> Option<&crate::processing::LocalMediaDiagnostic> {
-        self.inner.local.as_ref()
+    pub fn diagnostic(&self) -> Option<&crate::processing::Diagnostic> {
+        self.inner.diagnostic.as_ref()
+    }
+
+    /// Attaches the outcome of this attempt's publication.
+    pub fn with_publication(mut self, value: Publication) -> Self {
+        self.inner.publication = value;
+        self
+    }
+
+    /// Adds the caller-relative item without replacing more specific nested evidence.
+    pub(crate) fn at_input(mut self, location: InputLocation) -> Self {
+        if let Some(diagnostic) = self.inner.diagnostic.as_mut() {
+            diagnostic.location.get_or_insert(location);
+        }
+        self
+    }
+
+    /// Returns structured destination evidence for recovery.
+    pub fn publication(&self) -> Publication {
+        self.inner.publication
+    }
+
+    pub(crate) fn before_publication(self) -> Self {
+        if self.publication() == Publication::NotApplicable {
+            self.with_publication(Publication::NotCommitted)
+        } else {
+            self
+        }
     }
 
     /// Returns the stable failure classification.

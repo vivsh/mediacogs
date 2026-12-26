@@ -1,5 +1,5 @@
 use super::{
-    ExecuteLocal, LocalRequest, MediaProcessor,
+    Execute, MediaProcessor, Request,
     client::private,
     diagnostic::*,
     image::{Fit, Framing, contain_scale, invalid, size},
@@ -33,37 +33,58 @@ pub enum AudioMux<'a> {
 #[non_exhaustive]
 pub struct TrimVideo<'a> {
     /// Source clip.
-    pub input: &'a Path,
+    pub(super) input: &'a Path,
     /// New MP4 destination.
-    pub output: &'a Path,
-    /// Positive duration cap in seconds.
-    pub max_seconds: u16,
+    pub(super) output: &'a Path,
+    /// Positive elapsed time cap.
+    pub(super) limit: Duration,
     /// Optional output framing.
-    pub fit: Option<Fit>,
+    pub(super) fit: Option<Fit>,
 }
 impl<'a> TrimVideo<'a> {
+    /// Returns the requested input.
+    pub fn input(&self) -> &'a Path {
+        self.input
+    }
+    /// Returns the requested output.
+    pub fn output(&self) -> &'a Path {
+        self.output
+    }
+    /// Returns the requested limit.
+    pub fn limit(&self) -> Duration {
+        self.limit
+    }
+    /// Returns the requested fit.
+    pub fn get_fit(&self) -> Option<Fit> {
+        self.fit
+    }
+
     /// Constructs the required inputs for TrimVideo.
-    pub fn new(input: &'a Path, output: &'a Path, max_seconds: u16) -> Self {
+    pub fn new(input: &'a Path, limit: Duration, output: &'a Path) -> Self {
         Self {
             input,
             output,
-            max_seconds,
+            limit,
             fit: None,
         }
     }
     /// Optional output framing.
-    pub fn with_fit(mut self, value: Fit) -> Self {
+    #[must_use]
+    pub fn fit(mut self, value: Fit) -> Self {
         self.fit = Some(value);
         self
     }
 }
 impl private::Sealed for TrimVideo<'_> {}
-impl LocalRequest for TrimVideo<'_> {
+impl Request for TrimVideo<'_> {
     type Output = ();
+    const OPERATION: &'static str = "trim_video";
 }
-impl ExecuteLocal<TrimVideo<'_>> for MediaProcessor {
+impl Execute<TrimVideo<'_>> for MediaProcessor {
     async fn execute(&self, req: TrimVideo<'_>) -> Result<(), MediaError> {
-        trim(self, req).await
+        trim(self, req)
+            .await
+            .map_err(MediaError::before_publication)
     }
 }
 /// Produces exactly the requested count of silent frames.
@@ -71,21 +92,46 @@ impl ExecuteLocal<TrimVideo<'_>> for MediaProcessor {
 #[non_exhaustive]
 pub struct TrimVideoFrames<'a> {
     /// Source clip.
-    pub input: &'a Path,
+    pub(super) input: &'a Path,
     /// New MP4 destination.
-    pub output: &'a Path,
+    pub(super) output: &'a Path,
     /// Exact number of frames.
-    pub frames: u32,
+    pub(super) frames: u32,
     /// Playback frames per second.
-    pub fps: u32,
+    pub(super) fps: u32,
     /// Optional exact output canvas. Center-pad the native raster without rescaling.
-    pub padding: Option<Canvas>,
+    pub(super) padding: Option<Canvas>,
     /// Accepted encoded source rasters, when restricted by the caller.
-    pub allowed_input_sizes: Option<&'a [Canvas]>,
+    pub(super) allowed_input_sizes: Option<&'a [Canvas]>,
 }
 impl<'a> TrimVideoFrames<'a> {
+    /// Returns the requested input.
+    pub fn input(&self) -> &'a Path {
+        self.input
+    }
+    /// Returns the requested output.
+    pub fn output(&self) -> &'a Path {
+        self.output
+    }
+    /// Returns the requested frames.
+    pub fn frames(&self) -> u32 {
+        self.frames
+    }
+    /// Returns the requested fps.
+    pub fn fps(&self) -> u32 {
+        self.fps
+    }
+    /// Returns the requested padding.
+    pub fn get_padding(&self) -> Option<Canvas> {
+        self.padding
+    }
+    /// Returns the requested allowed input sizes.
+    pub fn get_allowed_input_sizes(&self) -> Option<&'a [Canvas]> {
+        self.allowed_input_sizes
+    }
+
     /// Constructs the required inputs for TrimVideoFrames.
-    pub fn new(input: &'a Path, output: &'a Path, frames: u32, fps: u32) -> Self {
+    pub fn new(input: &'a Path, frames: u32, fps: u32, output: &'a Path) -> Self {
         Self {
             input,
             output,
@@ -96,23 +142,28 @@ impl<'a> TrimVideoFrames<'a> {
         }
     }
     /// Centers the native picture on a black canvas. A smaller canvas fails validation.
-    pub fn with_padding(mut self, canvas: Canvas) -> Self {
+    #[must_use]
+    pub fn padding(mut self, canvas: Canvas) -> Self {
         self.padding = Some(canvas);
         self
     }
     /// Requires the primary picture to match one of the listed exact input sizes.
-    pub fn with_allowed_input_sizes(mut self, sizes: &'a [Canvas]) -> Self {
+    #[must_use]
+    pub fn allowed_input_sizes(mut self, sizes: &'a [Canvas]) -> Self {
         self.allowed_input_sizes = Some(sizes);
         self
     }
 }
 impl private::Sealed for TrimVideoFrames<'_> {}
-impl LocalRequest for TrimVideoFrames<'_> {
+impl Request for TrimVideoFrames<'_> {
     type Output = ();
+    const OPERATION: &'static str = "trim_video_frames";
 }
-impl ExecuteLocal<TrimVideoFrames<'_>> for MediaProcessor {
+impl Execute<TrimVideoFrames<'_>> for MediaProcessor {
     async fn execute(&self, req: TrimVideoFrames<'_>) -> Result<(), MediaError> {
-        trim_frames(self, req).await
+        trim_frames(self, req)
+            .await
+            .map_err(MediaError::before_publication)
     }
 }
 /// Remuxes primary encoded picture without re-encoding.
@@ -120,15 +171,28 @@ impl ExecuteLocal<TrimVideoFrames<'_>> for MediaProcessor {
 #[non_exhaustive]
 pub struct CopyVideoStream<'a> {
     /// Source clip.
-    pub input: &'a Path,
+    pub(super) input: &'a Path,
     /// New MP4 destination.
-    pub output: &'a Path,
+    pub(super) output: &'a Path,
     /// Audio removal or replacement policy.
-    pub audio: AudioMux<'a>,
+    pub(super) audio: AudioMux<'a>,
 }
 impl<'a> CopyVideoStream<'a> {
+    /// Returns the requested input.
+    pub fn input(&self) -> &'a Path {
+        self.input
+    }
+    /// Returns the requested output.
+    pub fn output(&self) -> &'a Path {
+        self.output
+    }
+    /// Returns the requested audio.
+    pub fn audio(&self) -> AudioMux<'a> {
+        self.audio
+    }
+
     /// Constructs the required inputs for CopyVideoStream.
-    pub fn new(input: &'a Path, output: &'a Path, audio: AudioMux<'a>) -> Self {
+    pub fn new(input: &'a Path, audio: AudioMux<'a>, output: &'a Path) -> Self {
         Self {
             input,
             output,
@@ -137,12 +201,15 @@ impl<'a> CopyVideoStream<'a> {
     }
 }
 impl private::Sealed for CopyVideoStream<'_> {}
-impl LocalRequest for CopyVideoStream<'_> {
+impl Request for CopyVideoStream<'_> {
     type Output = ();
+    const OPERATION: &'static str = "copy_video_stream";
 }
-impl ExecuteLocal<CopyVideoStream<'_>> for MediaProcessor {
+impl Execute<CopyVideoStream<'_>> for MediaProcessor {
     async fn execute(&self, req: CopyVideoStream<'_>) -> Result<(), MediaError> {
-        copy_picture(self, req).await
+        copy_picture(self, req)
+            .await
+            .map_err(MediaError::before_publication)
     }
 }
 /// Build aspect-preserving geometry for the requested exact output raster.
@@ -172,16 +239,20 @@ pub(super) async fn finish(
     path: &Path,
     profile: MediaProfile,
     mix: Option<&super::AudioMix<'_>>,
-) -> Result<(), MediaError> {
+) -> Result<super::MediaInfo, MediaError> {
     cmd.args(["-movflags", "+faststart", "-f", "mp4"]).arg(path);
     super::render_audio::encode(r, op, cmd, mix).await?;
-    probe::verify(r, op, path, profile).await
+    probe::verify_container(r, op, path, profile).await
 }
 /// Trim with an optional canvas while retaining existing audio and video cadence.
 async fn trim(r: &impl Runner, req: TrimVideo<'_>) -> Result<(), MediaError> {
-    const OP: &str = "trim_video";
-    if req.max_seconds == 0 {
-        return Err(invalid(OP, "duration must be positive"));
+    const OP: &str = TrimVideo::OPERATION;
+    let cap_us = req.limit.as_micros();
+    if cap_us == 0 || cap_us > i64::MAX as u128 {
+        return Err(invalid(
+            OP,
+            "duration must fit the positive microsecond clock",
+        ));
     }
     let profile = if probe::metadata(r, req.input, OP).await?.audio().is_some() {
         MediaProfile::Mp4H264Aac
@@ -192,7 +263,7 @@ async fn trim(r: &impl Runner, req: TrimVideo<'_>) -> Result<(), MediaError> {
         let mut cmd = tools::command(Tool::Ffmpeg);
         tools::input(&mut cmd, tools::VIDEO, req.input, OP)?;
         cmd.args(["-map", "0:V:0", "-map", "0:a:0?", "-t"])
-            .arg(req.max_seconds.to_string());
+            .arg(format!("{cap_us}us"));
         if let Some(f) = &req.fit {
             cmd.arg("-vf").arg(fit(f.canvas, f.framing, false, OP)?);
         }
@@ -206,26 +277,24 @@ async fn trim(r: &impl Runner, req: TrimVideo<'_>) -> Result<(), MediaError> {
             "-c:a",
             "aac",
         ]);
-        finish(r, OP, cmd, path, profile, None).await
+        finish(r, OP, cmd, path, profile, None).await.map(drop)
     })
     .await
 }
 /// Reject a short or unreadable output before exposing the staged file.
-pub(super) async fn check_count(
-    r: &impl Runner,
+pub(super) fn check_count(
+    info: &super::MediaInfo,
     op: &'static str,
-    path: &Path,
     expected: u64,
 ) -> Result<(), MediaError> {
-    let actual = probe::metadata(r, path, op)
-        .await?
+    let actual = info
         .picture()
         .and_then(|s| s.frame_count)
         .ok_or_else(|| probe::bad(op, "output has no frame count"))?;
     if actual != expected {
-        return Err(LocalMediaDiagnostic::new(
-            LocalStage::Verification,
-            LocalIssue::FrameCountMismatch { expected, actual },
+        return Err(Diagnostic::new(
+            Stage::Verification,
+            Issue::FrameCountMismatch { expected, actual },
         )
         .error(
             op,
@@ -278,7 +347,7 @@ async fn frame_filter(
 }
 /// Convert cadence and validate the exact frame count before committing the output.
 async fn trim_frames(r: &impl Runner, req: TrimVideoFrames<'_>) -> Result<(), MediaError> {
-    const OP: &str = "trim_video_frames";
+    const OP: &str = TrimVideoFrames::OPERATION;
     if req.frames == 0 || req.fps == 0 {
         return Err(invalid(OP, "frame count and frame rate must be positive"));
     }
@@ -294,10 +363,10 @@ async fn trim_frames(r: &impl Runner, req: TrimVideoFrames<'_>) -> Result<(), Me
             .args(["-an", "-frames:v"])
             .arg(req.frames.to_string())
             .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"]);
-        finish(r, OP, cmd, path, MediaProfile::Video, None).await?;
-        check_count(r, OP, path, u64::from(req.frames)).await?;
+        let info = finish(r, OP, cmd, path, MediaProfile::Video, None).await?;
+        check_count(&info, OP, u64::from(req.frames))?;
         if let Some(canvas) = req.padding {
-            probe::verify_size(r, OP, path, canvas).await?;
+            probe::verify_size(&info, OP, canvas)?;
         }
         Ok(())
     })
@@ -305,7 +374,7 @@ async fn trim_frames(r: &impl Runner, req: TrimVideoFrames<'_>) -> Result<(), Me
 }
 /// Attach validated audio or strip it while preserving encoded picture packets.
 async fn copy_picture(r: &impl Runner, req: CopyVideoStream<'_>) -> Result<(), MediaError> {
-    const OP: &str = "copy_video_stream";
+    const OP: &str = CopyVideoStream::OPERATION;
     tools::render(OP, req.output, async |path| {
         let mut cmd = tools::command(Tool::Ffmpeg);
         tools::input(&mut cmd, tools::VIDEO, req.input, OP)?;
@@ -315,16 +384,16 @@ async fn copy_picture(r: &impl Runner, req: CopyVideoStream<'_>) -> Result<(), M
                 .duration;
             let audio = probe::duration(r, AudioDuration::new(input), OP).await?;
             if audio.saturating_sub(picture) > Duration::from_micros(1) {
-                return Err(LocalMediaDiagnostic::new(
-                    LocalStage::Validation,
-                    LocalIssue::AudioOverrun { picture, audio },
+                return Err(Diagnostic::new(
+                    Stage::Validation,
+                    Issue::AudioOverrun { picture, audio },
                 )
                 .error(
                     OP,
                     format!("audio ends at {audio:?}, picture ends at {picture:?}"),
                 ));
             }
-            tools::input(&mut cmd, "wav", input, OP)?;
+            tools::input(&mut cmd, probe::AUDIO, input, OP)?;
             cmd.args([
                 "-map",
                 "0:V:0",
