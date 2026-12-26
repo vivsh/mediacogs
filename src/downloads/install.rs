@@ -285,13 +285,7 @@ async fn publish(pending: PathBuf, target: PathBuf) -> io::Result<()> {
         target_os = "redox"
     ))]
     {
-        tokio::task::spawn_blocking(move || {
-            use rustix::fs::{CWD, RenameFlags, renameat_with};
-            renameat_with(CWD, &pending, CWD, &target, RenameFlags::NOREPLACE)
-                .map_err(io::Error::from)
-        })
-        .await
-        .map_err(io::Error::other)?
+        crate::staging::rename_new(pending, target).await
     }
     #[cfg(not(any(
         target_os = "linux",

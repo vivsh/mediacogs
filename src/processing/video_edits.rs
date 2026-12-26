@@ -9,10 +9,51 @@ use super::{
 use crate::MediaError;
 use std::path::Path;
 
+/// Direction of incoming movement.
+#[derive(Clone, Copy, Debug)]
+pub enum Direction {
+    /// Toward the left.
+    Left,
+    /// Toward the right.
+    Right,
+    /// Toward the top.
+    Up,
+    /// Toward the bottom.
+    Down,
+}
 /// How two adjacent video clips join.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub enum Transition {
+    /// Fade through an RGB color.
+    FadeThrough {
+        /// Length in frames.
+        frames: u32,
+        /// Midpoint color.
+        color: [u8; 3],
+    },
+    /// Move the incoming picture over the outgoing one.
+    Slide {
+        /// Positive overlap.
+        frames: u32,
+        /// Direction of travel.
+        direction: Direction,
+    },
+    /// Move both pictures together.
+    Push {
+        /// Positive overlap.
+        frames: u32,
+        /// Direction of travel.
+        direction: Direction,
+    },
+    /// Move the reveal edge over two stationary pictures.
+    Wipe {
+        /// Positive overlap.
+        frames: u32,
+        /// Direction of travel.
+        direction: Direction,
+    },
+
     /// Overlaps adjacent clips for this many frames and blends their pictures.
     Dissolve {
         /// Positive number of overlapping frames.
@@ -21,30 +62,68 @@ pub enum Transition {
 }
 
 impl Transition {
+    fn frames(self) -> u32 {
+        match self {
+            Self::FadeThrough { frames, .. }
+            | Self::Dissolve { frames }
+            | Self::Slide { frames, .. }
+            | Self::Wipe { frames, .. }
+            | Self::Push { frames, .. } => frames,
+        }
+    }
+    fn join(self, g: &mut String, i: usize, fps: u32) {
+        let next = i + 1;
+        let n = self.frames();
+        let d = u64::from(n) + 1;
+        match self {
+            Self::Dissolve { .. } => g.push_str(&format!(
+                "[tail{i}][head{next}]blend=shortest=1:all_expr='A*(1-N/{d})+B*N/{d}'[blend{next}];"
+            )),
+            Self::FadeThrough {
+                color: [r, green, b],
+                ..
+            } => {
+                let y =
+                    16. + (65.481 * r as f64 + 128.553 * green as f64 + 24.966 * b as f64) / 255.;
+                let u =
+                    128. + (-37.797 * r as f64 - 74.203 * green as f64 + 112. * b as f64) / 255.;
+                let v = 128. + (112. * r as f64 - 93.786 * green as f64 - 18.214 * b as f64) / 255.;
+                let plane = |c: f64| {
+                    format!("A*max(0,1-2*N/{d})+B*max(0,2*N/{d}-1)+{c}*(1-abs(2*N/{d}-1))")
+                };
+                g.push_str(&format!("[tail{i}][head{next}]blend=shortest=1:c0_expr='{}':c1_expr='{}':c2_expr='{}'[blend{next}];",plane(y),plane(u),plane(v)));
+            }
+            Self::Wipe { direction, .. }
+            | Self::Slide { direction, .. }
+            | Self::Push { direction, .. } => {
+                let dir = match direction {
+                    Direction::Left => "left",
+                    Direction::Right => "right",
+                    Direction::Up => "up",
+                    Direction::Down => "down",
+                };
+                let mode = match self {
+                    Self::Wipe { .. } => "wipe",
+                    Self::Slide { .. } => "cover",
+                    _ => "slide",
+                };
+                let us = (d * 1_000_000 + u64::from(fps) / 2) / u64::from(fps);
+                g.push_str(&format!("[tail{i}]tpad=start=1:start_mode=clone,settb=1/{fps},setpts=N[xo{i}];[head{next}]tpad=start=1:start_mode=clone,settb=1/{fps},setpts=N[xi{i}];[xo{i}][xi{i}]xfade=transition={mode}{dir}:duration={us}us,trim=start_frame=1:end_frame={d},setpts=PTS-STARTPTS[blend{next}];"));
+            }
+        }
+    }
+
     /// Blends the end of a clip with the opening of the next clip for the given frame count.
     pub fn dissolve(frames: u32) -> Self {
         Self::Dissolve { frames }
     }
 }
 
-/// An effect on the final assembled picture, including its layers.
-#[derive(Clone, Copy, Debug)]
-#[non_exhaustive]
-pub enum Effect {
-    /// Starts at black and reaches full brightness over the opening frames.
-    FadeIn {
-        /// Positive number of output frames affected.
-        frames: u32,
-    },
-    /// Fades to black over the closing frames.
-    FadeOut {
-        /// Positive number of output frames affected.
-        frames: u32,
-    },
-}
+type Selection = (std::ops::Range<u64>, (u32, u32));
 
 /// Resolved footage lengths after cadence conversion, with non-overlapping transition regions.
 pub(super) struct Timeline {
+    pub(super) sources: Vec<Option<Selection>>,
     pub(super) lengths: Vec<u64>,
     pub(super) overlaps: Vec<u64>,
     pub(super) frames: u64,
@@ -52,7 +131,10 @@ pub(super) struct Timeline {
 
 /// Straight cuts and static branding without sound need no frame-counting pass.
 fn needs_clock(req: &RenderVideo<'_>, infos: &[Option<MediaInfo>]) -> bool {
-    !req.audio_placements.is_empty()
+    req.encoding != super::VideoEncoding::default()
+        || req.clips.iter().any(Clip::edited)
+        || !req.subtitles.is_empty()
+        || req.audio_mix.is_some()
         || video_audio::has_base(req.audio, infos)
         || req.timing == ClipTiming::Duration
         || req.max_seconds.is_some()
@@ -102,7 +184,8 @@ impl Timeline {
         }
         let cadence = format!("setpts=PTS-STARTPTS,fps={fps}");
         let mut overlaps = vec![0; paths.len().saturating_sub(1)];
-        for &(after, Transition::Dissolve { frames }) in transitions {
+        for &(after, t) in transitions {
+            let frames = t.frames();
             let overlap = overlaps
                 .get_mut(after)
                 .ok_or_else(|| invalid(op, "transition needs a clip on each side"))?;
@@ -115,12 +198,61 @@ impl Timeline {
             *overlap = u64::from(frames);
         }
         let mut lengths = Vec::with_capacity(paths.len());
+        let mut sources = Vec::new();
         let mut total = 0u64;
         for (i, path) in paths.iter().enumerate() {
             if count_limit.is_some() {
                 infos.push(probe_clip(i).await?);
             }
+            let mut source = None;
             let frames = match path {
+                Clip::Video {
+                    path: input,
+                    trim,
+                    playback,
+                    crops,
+                } if path.edited() => {
+                    let raster = infos[i]
+                        .as_ref()
+                        .and_then(|v| v.picture())
+                        .and_then(|p| p.canvas)
+                        .ok_or_else(|| {
+                            invalid(op, "missing source geometry").with_local_input_index(i)
+                        })?;
+                    let n = count_filtered(
+                        runner,
+                        op,
+                        input,
+                        &cadence,
+                        trim.as_ref().map(|t| u64::from(t.end)),
+                    )
+                    .await
+                    .map_err(|e| e.with_local_input_index(i))?;
+                    let window = trim
+                        .as_ref()
+                        .map_or(0..n, |t| u64::from(t.start)..u64::from(t.end));
+                    if window.end > n {
+                        return Err(invalid(op, "requested trim exceeds decoded source")
+                            .with_local_input_index(i));
+                    }
+                    let length = playback
+                        .length(
+                            window.end - window.start,
+                            u64::from(raster.width) * u64::from(raster.height),
+                            fps,
+                        )
+                        .map_err(|e| e.with_local_input_index(i))?;
+                    let geometry = if crops.is_some() {
+                        super::video_composition::display_size(runner, input, op)
+                            .await
+                            .map_err(|e| e.with_local_input_index(i))?
+                    } else {
+                        (raster.width, raster.height)
+                    };
+                    source = Some((window, geometry));
+                    length
+                }
+
                 Clip::Image { frames, .. } => u64::from(*frames),
                 Clip::Video { .. } if req.timing == ClipTiming::Duration => u64::from(
                     infos[i]
@@ -144,6 +276,7 @@ impl Timeline {
                 .checked_add(frames - head)
                 .ok_or_else(|| invalid(op, "output frame count overflow"))?;
             lengths.push(frames);
+            sources.push(source);
             if count_limit.is_some_and(|limit| total >= limit) {
                 break;
             }
@@ -151,14 +284,18 @@ impl Timeline {
         if let Some(limit) = limit {
             total = total.min(limit);
         }
-        for effect in effects {
-            let (Effect::FadeIn { frames } | Effect::FadeOut { frames }) = *effect;
+        for (_, effect) in effects {
+            let (super::Effect::FadeIn { frames } | super::Effect::FadeOut { frames }) = *effect
+            else {
+                continue;
+            };
             if frames == 0 || u64::from(frames) > total || total > i32::MAX as u64 {
                 return Err(invalid(op, "fade must fit inside the output frame range"));
             }
         }
         Ok((
             Some(Self {
+                sources,
                 lengths,
                 overlaps,
                 frames: total,
@@ -172,7 +309,12 @@ impl Timeline {
     }
 
     /// Separates disjoint clip regions, blends each overlap, and joins them on the output clock.
-    pub(super) fn append_picture(&self, graph: &mut String, fps: u32) {
+    pub(super) fn append_picture(
+        &self,
+        graph: &mut String,
+        fps: u32,
+        transitions: &[(usize, Transition)],
+    ) {
         let mut parts = Vec::new();
         for (i, &length) in self.lengths.iter().enumerate() {
             let (head, tail) = adjacent(&self.overlaps, i);
@@ -191,14 +333,8 @@ impl Timeline {
             }
             append_slices(graph, i, &slices);
         }
-        for (i, &frames) in self.overlaps.iter().enumerate() {
-            if frames > 0 {
-                let next = i + 1;
-                let divisor = frames + 1;
-                graph.push_str(&format!(
-                    "[tail{i}][head{next}]blend=shortest=1:all_expr='A*(1-N/{divisor})+B*N/{divisor}'[blend{next}];"
-                ));
-            }
+        for &(i, t) in transitions {
+            t.join(graph, i, fps);
         }
         for part in &parts {
             graph.push_str(&format!("[{part}]"));
@@ -208,24 +344,6 @@ impl Timeline {
             parts.len(),
             self.frames
         ));
-    }
-
-    /// Runs effects in insertion order on the final composed frames.
-    pub(super) fn append_effects(&self, graph: &mut String, picture: &str, effects: &[Effect]) {
-        graph.push_str(&format!(";[{picture}]"));
-        for effect in effects {
-            let (direction, start, frames) = match *effect {
-                Effect::FadeIn { frames } => ("in", 0, frames),
-                Effect::FadeOut { frames: 1 } if self.frames == 1 => ("in", 0, 1),
-                Effect::FadeOut { frames: 1 } => ("out", self.frames - 2, 1),
-                Effect::FadeOut { frames } => ("out", self.frames - u64::from(frames), frames),
-            };
-            let intervals = frames.saturating_sub(1).max(1);
-            graph.push_str(&format!(
-                "fade=t={direction}:s={start}:n={intervals}:color=black,"
-            ));
-        }
-        graph.push_str("format=yuv420p[v]");
     }
 }
 
@@ -278,16 +396,5 @@ pub(super) async fn count_filtered(
     let out = runner
         .run(op, LocalStage::Probe, Tool::Ffmpeg, cmd, 16 * 1024)
         .await?;
-    let text = std::str::from_utf8(&out).map_err(|_| probe::bad(op, "invalid progress output"))?;
-    text.trim_end()
-        .strip_suffix("progress=end")
-        .and_then(|report| {
-            report
-                .lines()
-                .rev()
-                .find_map(|line| line.strip_prefix("frame="))
-        })
-        .and_then(|frames| frames.trim().parse::<u64>().ok())
-        .filter(|n| *n > 0)
-        .ok_or_else(|| probe::bad(op, "clip has no normalized frames"))
+    tools::progress_value(&out, op, "frame=")
 }

@@ -192,14 +192,21 @@ pub(super) enum Fill {
 pub(super) enum Content<'a> {
     Image(ImageInput<'a>),
     Text(TextBox<'a>, &'a str),
+    #[cfg(feature = "ffmpeg")]
+    Subtitles(TextBox<'a>, &'a [super::Cue<'a>]),
     Fill(Fill),
-    Video { path: &'a Path },
+    Video {
+        path: &'a Path,
+    },
 }
 
 /// One ordered image, text or video layer. Starts at the top left at full opacity.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layer<'a> {
     pub(super) content: Content<'a>,
+    pub(super) mask: Option<super::Mask<'a>>,
+    #[cfg(feature = "ffmpeg")]
+    pub(super) motion: Option<super::Motion<'a>>,
     anchor: Anchor,
     offset: (i32, i32),
     pub(super) opacity: f32,
@@ -216,9 +223,12 @@ pub struct Layer<'a> {
 }
 
 impl<'a> Layer<'a> {
-    fn new(content: Content<'a>) -> Self {
+    pub(super) fn new(content: Content<'a>) -> Self {
         Self {
             content,
+            mask: None,
+            #[cfg(feature = "ffmpeg")]
+            motion: None,
             anchor: Anchor::TopLeft,
             offset: (0, 0),
             opacity: 1.0,
@@ -301,8 +311,16 @@ impl<'a> Layer<'a> {
         self
     }
 
+    #[cfg(feature = "ffmpeg")]
+    pub(super) fn anchor_offset(&self) -> (Anchor, (i32, i32)) {
+        (self.anchor, self.offset)
+    }
     pub(super) fn placement(&self, canvas: (u32, u32), layer: (u32, u32)) -> (i64, i64) {
         let (x, y) = self.anchor.position(canvas, layer);
+        #[cfg(feature = "ffmpeg")]
+        if self.motion.is_some() {
+            return (x + i64::from(self.offset.0), y + i64::from(self.offset.1));
+        }
         (
             (x + i64::from(self.offset.0)).clamp(-i64::from(layer.0), i64::from(canvas.0)),
             (y + i64::from(self.offset.1)).clamp(-i64::from(layer.1), i64::from(canvas.1)),
@@ -312,7 +330,10 @@ impl<'a> Layer<'a> {
     /// Static normal layers use framesync to follow the primary picture through EOF.
     #[cfg(feature = "ffmpeg")]
     pub(super) fn needs_clock(&self) -> bool {
-        self.range.is_some()
+        matches!(self.content, Content::Subtitles(..))
+            || self.range.is_some()
+            || self.motion.is_some()
+            || matches!(self.mask, Some(super::Mask::Video { .. }))
             || self.fade_in != 0
             || self.fade_out != 0
             || self.blend != Blend::Normal
@@ -324,6 +345,15 @@ impl<'a> Layer<'a> {
             return Err("layer opacity must be between zero and one");
         }
         self.transform.validate()?;
+        if let Some(super::Mask::ChromaKey {
+            similarity,
+            softness,
+            ..
+        }) = self.mask
+            && (!(0.0..=1.).contains(&similarity) || !(0.0..=1.).contains(&softness))
+        {
+            return Err("invalid chroma key radius or softness");
+        }
         if self.width.is_some() && (self.fit.is_some() || self.framing.is_some())
             || self.fit.is_some() && self.framing.is_some()
         {
@@ -469,7 +499,14 @@ pub(super) async fn prepare(
             })
             .await?
         }
+        #[cfg(feature = "ffmpeg")]
+        Content::Subtitles(..) => return Err(invalid("subtitle tracks require video output")),
         Content::Video { .. } => return Err(invalid("moving layers require a video output")),
+    };
+    let pixels = if let Some(mask) = layer.mask {
+        super::mask::apply(pixels, mask, op, index).await?
+    } else {
+        pixels
     };
     let opacity = layer.opacity;
     let radius = layer.radius;

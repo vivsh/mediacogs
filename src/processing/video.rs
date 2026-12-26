@@ -149,13 +149,15 @@ impl ExecuteLocal<CopyVideoStream<'_>> for MediaProcessor {
 pub(super) fn fit(
     canvas: Canvas,
     framing: Framing,
+    alpha: bool,
     op: &'static str,
 ) -> Result<String, MediaError> {
     let (w, h) = size(canvas, true, op)?;
     Ok(match framing {
         Framing::Contain => {
             let scale = contain_scale(&w.to_string(), &h.to_string(), 2);
-            format!("{scale},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2")
+            let color = if alpha { "black@0" } else { "black" };
+            format!("{scale},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color={color}")
         }
         Framing::Cover => format!(
             "crop=w='max(1,min(iw,ih*{w}/{h}/sar))':h='max(1,min(ih,iw*sar*{h}/{w}))':exact=1,scale={w}:{h},setsar=1"
@@ -169,9 +171,10 @@ pub(super) async fn finish(
     mut cmd: Command,
     path: &Path,
     profile: MediaProfile,
+    mix: Option<&super::AudioMix<'_>>,
 ) -> Result<(), MediaError> {
     cmd.args(["-movflags", "+faststart", "-f", "mp4"]).arg(path);
-    r.run(op, LocalStage::Render, Tool::Ffmpeg, cmd, 0).await?;
+    super::render_audio::encode(r, op, cmd, mix).await?;
     probe::verify(r, op, path, profile).await
 }
 /// Trim with an optional canvas while retaining existing audio and video cadence.
@@ -191,7 +194,7 @@ async fn trim(r: &impl Runner, req: TrimVideo<'_>) -> Result<(), MediaError> {
         cmd.args(["-map", "0:V:0", "-map", "0:a:0?", "-t"])
             .arg(req.max_seconds.to_string());
         if let Some(f) = &req.fit {
-            cmd.arg("-vf").arg(fit(f.canvas, f.framing, OP)?);
+            cmd.arg("-vf").arg(fit(f.canvas, f.framing, false, OP)?);
         }
         cmd.args([
             "-c:v",
@@ -203,7 +206,7 @@ async fn trim(r: &impl Runner, req: TrimVideo<'_>) -> Result<(), MediaError> {
             "-c:a",
             "aac",
         ]);
-        finish(r, OP, cmd, path, profile).await
+        finish(r, OP, cmd, path, profile, None).await
     })
     .await
 }
@@ -291,7 +294,7 @@ async fn trim_frames(r: &impl Runner, req: TrimVideoFrames<'_>) -> Result<(), Me
             .args(["-an", "-frames:v"])
             .arg(req.frames.to_string())
             .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"]);
-        finish(r, OP, cmd, path, MediaProfile::Video).await?;
+        finish(r, OP, cmd, path, MediaProfile::Video, None).await?;
         check_count(r, OP, path, u64::from(req.frames)).await?;
         if let Some(canvas) = req.padding {
             probe::verify_size(r, OP, path, canvas).await?;
@@ -337,7 +340,7 @@ async fn copy_picture(r: &impl Runner, req: CopyVideoStream<'_>) -> Result<(), M
             cmd.args(["-map", "0:V:0", "-an"]);
         }
         cmd.args(["-c:v", "copy"]);
-        finish(r, OP, cmd, path, MediaProfile::Video).await?;
+        finish(r, OP, cmd, path, MediaProfile::Video, None).await?;
         if matches!(req.audio, AudioMux::Replace { .. }) {
             probe::verify(r, OP, path, MediaProfile::Audio).await?;
         }

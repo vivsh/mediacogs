@@ -200,6 +200,12 @@ pub(super) async fn render(
     .await?;
     for (index, layer) in req.layers.into_iter().enumerate() {
         let input_index = index + 1;
+        #[cfg(feature = "ffmpeg")]
+        if layer.motion.is_some() {
+            return Err(
+                invalid(OP, "motion requires video output").with_local_input_index(input_index)
+            );
+        }
         if layer.range.is_some() || layer.fade_in != 0 || layer.fade_out != 0 {
             return Err(invalid(OP, "layer ranges and fades require a video output")
                 .with_local_input_index(input_index));

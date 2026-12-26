@@ -99,7 +99,7 @@ pub(crate) fn buffer_limit(w: u32, h: u32, bytes_per_pixel: u64) -> ImageResult<
 }
 
 /// Decode a complete PNG, including trailing chunks and checksums, and obtain its physical pixel aspect.
-fn png(reader: impl BufRead + Seek) -> ImageResult<(RgbaImage, f64)> {
+fn png(reader: impl BufRead + Seek, alpha: bool) -> ImageResult<(RgbaImage, f64)> {
     let bad = |e| match e {
         png::DecodingError::IoError(e) if e.kind() != io::ErrorKind::UnexpectedEof => {
             ImageError::IoError(e)
@@ -124,6 +124,18 @@ fn png(reader: impl BufRead + Seek) -> ImageResult<(RgbaImage, f64)> {
         return Err(malformed(
             ImageFormat::Png,
             "expected a standalone still, found animated PNG",
+        ));
+    }
+    if alpha
+        && !matches!(
+            info.color_type,
+            png::ColorType::Rgba | png::ColorType::GrayscaleAlpha
+        )
+        && info.trns.is_none()
+    {
+        return Err(malformed(
+            ImageFormat::Png,
+            "mask requires an alpha channel",
         ));
     }
     let invalid = || malformed(ImageFormat::Png, "invalid PNG raster length");
@@ -230,8 +242,15 @@ fn jpeg(mut reader: impl BufRead + Seek) -> ImageResult<(RgbaImage, f64)> {
 
 /// Require the selected codec for output verification and decode the entire still.
 fn read(
+    reader: impl BufRead + Seek,
+    expected: Option<ImageFormat>,
+) -> ImageResult<(RgbaImage, f64)> {
+    read_checked(reader, expected, false)
+}
+fn read_checked(
     mut reader: impl BufRead + Seek,
     expected: Option<ImageFormat>,
+    alpha: bool,
 ) -> ImageResult<(RgbaImage, f64)> {
     let format = image::guess_format(reader.fill_buf()?).ok();
     if let Some(required) = expected
@@ -243,7 +262,11 @@ fn read(
         ));
     }
     match format {
-        Some(ImageFormat::Png) => png(reader),
+        Some(ImageFormat::Png) => png(reader, alpha),
+        Some(ImageFormat::Jpeg) if alpha => Err(malformed(
+            ImageFormat::Jpeg,
+            "mask requires an alpha channel",
+        )),
         Some(ImageFormat::Jpeg) => jpeg(reader),
         Some(ImageFormat::WebP) => {
             let mut header = [0; 8];
@@ -254,6 +277,12 @@ fn read(
             }
             reader.rewind()?;
             let mut decoder = image::codecs::webp::WebPDecoder::new(reader)?;
+            if alpha && !decoder.color_type().has_alpha() {
+                return Err(malformed(
+                    ImageFormat::WebP,
+                    "mask requires an alpha channel",
+                ));
+            }
             if decoder.has_animation() {
                 return Err(malformed(
                     ImageFormat::WebP,
@@ -354,4 +383,30 @@ pub(super) async fn validate(
     )
     .await
     .map(|_| ())
+}
+
+pub(super) async fn mask(
+    op: &'static str,
+    index: usize,
+    input: ImageInput<'_>,
+    alpha: bool,
+) -> Result<RgbaImage, MediaError> {
+    let stage = LocalStage::Validation;
+    let (pixels, _) = match input {
+        ImageInput::File(p) => {
+            let p = p.to_owned();
+            blocking(op, stage, Some(index), move || {
+                read_checked(BufReader::new(File::open(p)?), None, alpha)
+            })
+            .await?
+        }
+        ImageInput::Buffer(b) => {
+            let bytes = b.to_vec();
+            blocking(op, stage, Some(index), move || {
+                read_checked(Cursor::new(bytes), None, alpha)
+            })
+            .await?
+        }
+    };
+    Ok(pixels)
 }

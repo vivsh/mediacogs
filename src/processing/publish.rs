@@ -6,6 +6,17 @@ pub(crate) async fn render<F>(op: &'static str, output: &Path, produce: F) -> Re
 where
     F: AsyncFnOnce(&Path) -> Result<(), MediaError>,
 {
+    publish(op, output, false, produce).await
+}
+pub(crate) async fn publish<F>(
+    op: &'static str,
+    output: &Path,
+    directory: bool,
+    produce: F,
+) -> Result<(), MediaError>
+where
+    F: AsyncFnOnce(&Path) -> Result<(), MediaError>,
+{
     let output =
         super::client::file(output).map_err(|e| io_error(op, LocalStage::Validation, e))?;
     let parent = output
@@ -22,6 +33,13 @@ where
         "Output already committed",
         async |dir| {
             let path = dir.join("result");
+            if directory {
+                tokio::fs::create_dir(&path)
+                    .await
+                    .map_err(|e| io_error(op, LocalStage::Render, e))?;
+                produce(&path).await?;
+                return exclusive(op, path, output).await;
+            }
             produce(&path).await?;
             let meta = tokio::fs::metadata(&path)
                 .await
@@ -70,4 +88,25 @@ pub(super) async fn staged<T>(
         work,
     )
     .await
+}
+
+async fn exclusive(
+    op: &'static str,
+    source: std::path::PathBuf,
+    output: std::path::PathBuf,
+) -> Result<(), MediaError> {
+    #[cfg(all(feature = "ffmpeg", any(target_os = "macos", target_os = "linux")))]
+    {
+        crate::staging::rename_new(source, output)
+            .await
+            .map_err(|e| io_error(op, LocalStage::Commit, e))
+    }
+    #[cfg(not(all(feature = "ffmpeg", any(target_os = "macos", target_os = "linux"))))]
+    {
+        drop((source, output));
+        Err(
+            LocalMediaDiagnostic::new(LocalStage::Commit, LocalIssue::IncompatibleBuild)
+                .error(op, "no exclusive directory rename support on this platform"),
+        )
+    }
 }

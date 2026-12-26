@@ -54,3 +54,25 @@ pub(crate) async fn run<T>(
         (Ok(_), Err(cleanup)) => Err(cleanup_error(cleanup, true)),
     }
 }
+
+/// Publish an entire verified directory without replacing a concurrent winner.
+#[cfg(any(
+    all(feature = "ffmpeg", any(target_os = "macos", target_os = "linux")),
+    all(
+        feature = "downloads",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple",
+            target_os = "redox"
+        )
+    )
+))]
+pub(crate) async fn rename_new(pending: PathBuf, target: PathBuf) -> io::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, &pending, CWD, &target, RenameFlags::NOREPLACE).map_err(io::Error::from)
+    })
+    .await
+    .map_err(io::Error::other)?
+}

@@ -31,6 +31,11 @@ pub(super) fn command(tool: Tool) -> Command {
     }
     cmd
 }
+/// The native VP9 decoder discards WebM's separate alpha plane.
+pub(super) fn vp9_alpha_decoder(cmd: &mut Command) {
+    cmd.args(["-c:V:0", "libvpx-vp9"]);
+}
+
 /// Append a local standalone input with explicit demuxer and protocol restrictions.
 pub(super) fn input(
     cmd: &mut Command,
@@ -80,6 +85,9 @@ impl Runner for MediaProcessor {
             Tool::Ffprobe => &self.ffprobe,
         };
         let mut command = tokio::process::Command::new(exe);
+        if let Some(cwd) = cmd.get_current_dir() {
+            command.current_dir(cwd);
+        }
         command
             .args(cmd.get_args())
             .kill_on_drop(true)
@@ -108,7 +116,20 @@ impl Runner for MediaProcessor {
         )
         .map_err(io)?;
         if !status.success() || !errors.is_empty() {
-            let mut d = LocalMediaDiagnostic::new(stage, LocalIssue::ProcessFailure);
+            let issue = if [
+                b"No such filter:".as_slice(),
+                b"Unknown encoder ",
+                b"Unknown decoder ",
+                b"Unknown filter ",
+            ]
+            .iter()
+            .any(|phrase| errors.windows(phrase.len()).any(|w| w == *phrase))
+            {
+                LocalIssue::IncompatibleBuild
+            } else {
+                LocalIssue::ProcessFailure
+            };
+            let mut d = LocalMediaDiagnostic::new(stage, issue);
             d.tool = Some(tool);
             d.exit_code = status.code();
             #[cfg(unix)]
@@ -243,15 +264,16 @@ pub(super) async fn check(r: &impl Runner) -> Result<(), MediaError> {
             if tool == Tool::Ffprobe && !matches!(flag, "-demuxers" | "-decoders") {
                 continue;
             }
-            check_list(r, tool, flag, requirements).await?;
+            check_list(r, "create", tool, flag, requirements).await?;
         }
     }
     Ok(())
 }
 
 /// Read and check a capability list emitted by the selected executable.
-async fn check_list(
+pub(super) async fn check_list(
     r: &impl Runner,
+    op: &'static str,
     tool: Tool,
     flag: &str,
     requirements: &[&str],
@@ -259,7 +281,7 @@ async fn check_list(
     let mut cmd = Command::new(tool.name());
     cmd.args(["-hide_banner", flag]);
     let data = r
-        .run("create", LocalStage::Discovery, tool, cmd, 1024 * 1024)
+        .run(op, LocalStage::Discovery, tool, cmd, 1024 * 1024)
         .await?;
     let table = String::from_utf8_lossy(&data);
     let names: Vec<_> = table
@@ -271,7 +293,27 @@ async fn check_list(
         let mut diagnostic =
             LocalMediaDiagnostic::new(LocalStage::Discovery, LocalIssue::IncompatibleBuild);
         diagnostic.tool = Some(tool);
-        return Err(diagnostic.error("create", format!("{} {flag} lacks {missing}", tool.name())));
+        return Err(diagnostic.error(op, format!("{} {flag} lacks {missing}", tool.name())));
     }
     Ok(())
+}
+
+/// Read a positive counter from the final FFmpeg progress report.
+pub(super) fn progress_value(out: &[u8], op: &'static str, key: &str) -> Result<u64, MediaError> {
+    let text =
+        std::str::from_utf8(out).map_err(|_| super::probe::bad(op, "invalid progress output"))?;
+    text.trim_end()
+        .strip_suffix("progress=end")
+        .and_then(|report| {
+            report
+                .trim_end()
+                .rsplit("progress=continue")
+                .next()?
+                .lines()
+                .rev()
+                .find_map(|line| line.strip_prefix(key))
+        })
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .ok_or_else(|| super::probe::bad(op, "missing or invalid final FFmpeg progress counter"))
 }

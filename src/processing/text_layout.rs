@@ -30,7 +30,7 @@ pub(super) async fn measure(text: &str, style: TextBox<'_>) -> Result<crate::Can
     })
     .await
 }
-fn resolve_box(
+pub(super) fn resolve_box(
     text: &str,
     style: TextBox<'_>,
     canvas: Option<(u32, u32)>,
@@ -310,30 +310,61 @@ fn glyph_bounds(
     Ok(Some([left, top, right - left + 1, bottom - top + 1]))
 }
 impl Shaped {
-    fn paint(self) -> Result<RgbaImage, MediaError> {
+    fn paint(mut self) -> Result<RgbaImage, MediaError> {
+        self.render(None)
+    }
+    fn render(
+        &mut self,
+        mark: Option<(std::ops::Range<usize>, [u8; 3], &str)>,
+    ) -> Result<RgbaImage, MediaError> {
         let Self {
-            mut cache,
-            mut buffer,
-            mut fonts,
-            bounds: [left, top, w, h],
-            output,
-            style,
-            margins,
-            op,
+            cache,
+            buffer,
+            fonts,
+            ..
         } = self;
+        let [left, top, w, h] = self.bounds;
+        let (output, style, margins, op) = (self.output, self.style, self.margins, self.op);
         let (w, h) = (w as u32, h as u32);
         let [r, g, b, _] = style.color;
         let color = Color::rgb(r, g, b);
         still_codec::buffer_limit(w, h, 4)
             .map_err(|err| still_codec::failure(op, LocalStage::Render, None, err))?;
         let mut pixels = RgbaImage::new(w, h);
-        buffer.draw(&mut fonts, &mut cache, color, |x, y, _, _, pixel| {
+        let mut ink = |x: i32, y: i32, pixel: Color| {
             if pixel.a() != 0 {
                 pixels
                     .get_pixel_mut((x - left) as u32, (y - top) as u32)
                     .blend(&Rgba([pixel.r(), pixel.g(), pixel.b(), pixel.a()]));
             }
-        });
+        };
+        if let Some((span, rgb, text)) = mark {
+            let starts: Vec<_> = std::iter::once(0)
+                .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+                .collect();
+            for run in buffer.layout_runs() {
+                let line = *starts
+                    .get(run.line_i)
+                    .ok_or_else(|| invalid(op, "invalid text line"))?;
+                for g in run.glyphs {
+                    let (a, b) = (line + g.start, line + g.end);
+                    if [span.start, span.end].iter().any(|&i| i > a && i < b) {
+                        return Err(invalid(op, "highlight splits a glyph cluster"));
+                    }
+                    let c = if a >= span.start && b <= span.end {
+                        Color::rgb(rgb[0], rgb[1], rgb[2])
+                    } else {
+                        color
+                    };
+                    let p = g.physical((0., run.line_y), 1.);
+                    cache.with_pixels(fonts, p.cache_key, c, |x, y, pixel| {
+                        ink(p.x + x, p.y + y, pixel)
+                    });
+                }
+            }
+        } else {
+            buffer.draw(fonts, cache, color, |x, y, _, _, pixel| ink(x, y, pixel));
+        }
         let raster = text_effects::apply(pixels, style, margins);
         if raster.dimensions() == output {
             return Ok(raster);
@@ -377,4 +408,48 @@ async fn load_font(
             Some(bytes)
         }
     })
+}
+
+#[cfg(feature = "ffmpeg")]
+pub(super) async fn caption<T: Send + 'static>(
+    cue: &super::Cue<'_>,
+    style: TextBox<'_>,
+    canvas: (u32, u32),
+    index: usize,
+    mut output: impl FnMut(RgbaImage) -> Result<T, MediaError> + Send + 'static,
+) -> Result<Vec<(u32, T)>, MediaError> {
+    let marks = cue.highlights.to_vec();
+    let text = cue.text.to_owned();
+    let frames = cue.frames.clone();
+    let op = "render_video";
+    layout(
+        cue.text,
+        style,
+        Some(canvas),
+        op,
+        index,
+        move |mut shape| {
+            let mut changes = Vec::new();
+            let mut paint = |start, pixels| -> Result<(), MediaError> {
+                changes.push((frames.start + start, output(pixels)?));
+                Ok(())
+            };
+            let mut last = 0;
+            for m in marks {
+                if last < m.frames.start {
+                    paint(last, shape.render(None)?)?
+                }
+                last = m.frames.end;
+                paint(
+                    m.frames.start,
+                    shape.render(Some((m.bytes, m.color, &text)))?,
+                )?;
+            }
+            if last < frames.end - frames.start {
+                paint(last, shape.render(None)?)?
+            }
+            Ok(changes)
+        },
+    )
+    .await
 }

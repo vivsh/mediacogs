@@ -7,15 +7,16 @@ use super::{
 use crate::{Canvas, MediaError};
 use std::path::{Path, PathBuf};
 /// Builds the camera filter from in-bounds rectangles and the exact requested output geometry.
-fn camera(
+pub(super) fn camera(
     crops: Option<&(Rect, Rect)>,
     source: (u32, u32),
     canvas: Canvas,
     frames: u32,
     framing: Framing,
+    alpha: bool,
 ) -> Result<String, MediaError> {
     let Some((start, end)) = crops else {
-        return video::fit(canvas, framing, OP);
+        return video::fit(canvas, framing, alpha, OP);
     };
     let (w, h) = size(canvas, true, OP)?;
     for crop in [start, end] {
@@ -52,7 +53,7 @@ fn camera(
     ))
 }
 
-/// Stage one opaque source image, releasing its raster before decoding the next clip.
+/// Stage one source image, releasing its raster before decoding the next clip.
 pub(super) async fn stage(
     r: &MediaProcessor,
     input: ImageInput<'_>,
@@ -60,7 +61,7 @@ pub(super) async fn stage(
     output: &Path,
     crops: Option<&(Rect, Rect)>,
     frames: u32,
-    target: (Option<Canvas>, Framing),
+    target: (Option<Canvas>, Framing, bool),
 ) -> Result<(PathBuf, Canvas, String), MediaError> {
     let pixels = still::decode_source(Some(r), input, index, OP).await?;
     let (w, h) = pixels.dimensions();
@@ -69,10 +70,13 @@ pub(super) async fn stage(
             Canvas::exact(start.width, start.height)
         })
     });
-    let camera = camera(crops, (w, h), canvas, frames, target.1)?;
+    let camera = camera(crops, (w, h), canvas, frames, target.1, target.2)?;
     let source = output.with_file_name(format!("still-{index}.png"));
     let file = source.clone();
     still_codec::blocking(OP, LocalStage::Render, Some(index), move || {
+        if target.2 {
+            return pixels.save_with_format(file, image::ImageFormat::Png);
+        }
         // MP4 picture is opaque. Composite the still against black before sampling.
         let opaque = image::RgbImage::from_fn(w, h, |x, y| {
             let p = pixels[(x, y)];
@@ -86,8 +90,10 @@ pub(super) async fn stage(
         source,
         canvas,
         format!(
-            "format=yuv444p,tpad=stop={}:stop_mode=clone,{camera}",
-            frames - 1
+            "format={},tpad=stop={}:stop_mode=clone,{}",
+            if target.2 { "gbrap" } else { "yuv444p" },
+            frames - 1,
+            camera
         ),
     ))
 }

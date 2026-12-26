@@ -20,11 +20,12 @@ async fn real_audio_boundaries() {
     make_sources(&tone, &clip).await;
     let c = MediaProcessorOptions::default().create().await.unwrap();
     let wav = dir.path().join("mix");
-    c.execute(MixAudio::new(
+    c.execute(RenderAudio::new(
+        &AudioMix::default().with_clip_at(
+            Duration::from_millis(100),
+            AudioClip::new(&tone).with_max_duration(AudioTime::Samples(4800)),
+        ),
         &wav,
-        [MixTrack::new(&tone)
-            .with_start_ms(100)
-            .with_max_samples(4800)],
     ))
     .await
     .unwrap();
@@ -452,9 +453,12 @@ async fn verify_audio_and_image(c: &MediaProcessor, dir: &Path, audio: &Path, cl
     assert_eq!(rgba.len(), 24 * 32 * 4);
     assert_eq!(rgba[3], 0);
     let wav = dir.join("mix");
-    c.execute(MixAudio::new(
+    c.execute(RenderAudio::new(
+        &AudioMix::default().with_clip_at(
+            Duration::from_millis(100),
+            AudioClip::new(audio).with_gain_db(-6.0),
+        ),
         &wav,
-        [MixTrack::new(audio).with_start_ms(100).with_gain_db(-6.0)],
     ))
     .await
     .unwrap();
@@ -488,14 +492,15 @@ async fn verify_assembly(
         "{duration:?}"
     );
     let movie = dir.join("movie");
-    let placement = AudioPlacement::new(audio, 0..24_000, 6000)
-        .with_loop_samples(12_000)
-        .with_fade_out_samples(1200)
-        .with_gain_ramps(vec![GainRamp::new(0, 1200, -12.0, -6.0)]);
+    let placement = AudioClip::new(audio)
+        .with_trim(AudioTime::Samples(0)..AudioTime::Samples(24_000))
+        .with_loop_period(AudioTime::Samples(12_000))
+        .with_fade_out(AudioTime::Samples(1200))
+        .with_gain_ramp(GainRamp::new(0, 1200, -12., -6.));
     c.execute(
         RenderVideo::new([trimmed, voiced], &movie)
             .with_timing(mediacogs::ClipTiming::Duration)
-            .with_audio_placement(placement),
+            .with_audio_mix(&AudioMix::default().with_clip_at(AudioTime::Samples(6000), placement)),
     )
     .await
     .unwrap();
@@ -553,15 +558,17 @@ async fn real_sequence_rejects_short_placement_before_publication() {
     let output = dir.path().join("movie.mp4");
     // The fixture has 6,000 samples at 24 kHz, equivalent to 12,000 sequence samples.
     for placement in [
-        AudioPlacement::new(&tone, 0..48_000, 0),
-        AudioPlacement::new(&tone, 12_000..12_001, 0),
-        AudioPlacement::new(&tone, 0..48_000, 0).with_loop_samples(12_001),
+        AudioClip::new(&tone).with_trim(AudioTime::Samples(0)..AudioTime::Samples(48_000)),
+        AudioClip::new(&tone).with_trim(AudioTime::Samples(12_000)..AudioTime::Samples(12_001)),
+        AudioClip::new(&tone)
+            .with_trim(AudioTime::Samples(0)..AudioTime::Samples(48_000))
+            .with_loop_period(AudioTime::Samples(12_001)),
     ] {
         let error = c
             .execute(
                 RenderVideo::new([clip.as_path()], &output)
                     .with_timing(mediacogs::ClipTiming::Duration)
-                    .with_audio_placement(placement),
+                    .with_audio_mix(&AudioMix::new([placement])),
             )
             .await
             .unwrap_err();
@@ -574,7 +581,9 @@ async fn real_sequence_rejects_short_placement_before_publication() {
     c.execute(
         RenderVideo::new([clip.as_path()], &output)
             .with_timing(mediacogs::ClipTiming::Duration)
-            .with_audio_placement(AudioPlacement::new(&tone, 0..12_000, 0)),
+            .with_audio_mix(&AudioMix::new([
+                AudioClip::new(&tone).with_trim(AudioTime::Samples(0)..AudioTime::Samples(12_000))
+            ])),
     )
     .await
     .unwrap();

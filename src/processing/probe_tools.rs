@@ -10,7 +10,7 @@ use serde::Deserialize;
 use std::{path::Path, time::Duration};
 use tokio::io::AsyncBufReadExt;
 
-pub(super) const AUDIO: &str = "wav,mp3,flac,ogg,mov,aac,aiff";
+pub(super) const AUDIO: &str = "wav,mp3,flac,ogg,mov,aac,aiff,matroska,webm";
 const FORMATS: &str = "wav,mp3,flac,ogg,mov,aac,aiff,matroska,webm,png_pipe,jpeg_pipe,webp_pipe";
 const TIME_OP: &str = "measure_picture_timing";
 /// Playback span and average interval derived from actual frames.
@@ -182,7 +182,7 @@ fn micros(raw: &str, op: &'static str) -> Result<i64, MediaError> {
     Ok(v.round() as i64)
 }
 /// Convert typed ffprobe metadata while rejecting malformed measurements.
-async fn read(
+pub(super) async fn read(
     r: &impl Runner,
     path: &Path,
     op: &'static str,
@@ -345,7 +345,10 @@ fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
         .find_map(|(k, v)| (k == name && v != "N/A").then_some(v))
 }
 /// Count decoded audio samples and round once into the requested timebase.
-async fn samples(r: &impl Runner, req: CountAudioSamples<'_>) -> Result<u64, MediaError> {
+pub(super) async fn samples(
+    r: &impl Runner,
+    req: CountAudioSamples<'_>,
+) -> Result<u64, MediaError> {
     const OP: &str = "count_audio_samples";
     if req.at_rate_hz == 0 {
         return Err(

@@ -1,8 +1,8 @@
 #![cfg(feature = "ffmpeg")]
 
 use mediacogs::{
-    Anchor, AudioPlacement, Blend, Canvas, Clip, ClipTiming, Fit, Font, FontStyle, Framing,
-    Gradient, ImageProcessor, Layer, LocalIssue, MeasureText, MediaProcessorOptions, Rect,
+    Anchor, AudioClip, AudioMix, AudioTime, Blend, Canvas, Clip, ClipTiming, Fit, Font, FontStyle,
+    Framing, Gradient, ImageProcessor, Layer, LocalIssue, MeasureText, MediaProcessorOptions, Rect,
     RenderImage, RenderText, RenderVideo, Size, TextBox, TextOverflow, Transition, VideoAudio,
 };
 use std::{io::Cursor, path::Path, process::Command};
@@ -244,10 +244,13 @@ async fn real_timed_moving_overlay_preserves_clock_audio_and_atomic_output() {
     let clean = dir.path().join("clean.mp4");
     let mixed = dir.path().join("mixed.mp4");
     for (path, with_layer) in [(&clean, false), (&mixed, true)] {
+        let mix = AudioMix::new([
+            AudioClip::new(&music).with_trim(AudioTime::Samples(0)..AudioTime::Samples(96_000))
+        ]);
         let req = RenderVideo::new([first.as_path(), second.as_path()], path)
             .with_timing(ClipTiming::Duration)
             .with_canvas(Canvas::exact(64, 64))
-            .with_audio_placement(AudioPlacement::new(&music, 0..96_000, 0));
+            .with_audio_mix(&mix);
         let req = if with_layer {
             req.with_layer(Layer::video(&motion).with_source_offset(4).during(18..30))
         } else {
@@ -963,7 +966,7 @@ async fn real_mixed_clips_dissolve_at_both_boundaries_and_preserve_embedded_audi
     let failed = path("invalid.mp4");
     for invalid in [
         Clip::image(&bytes, 0),
-        Clip::video(&green).with_pan_zoom(Rect::new(0, 0, 64, 64), Rect::new(0, 0, 64, 64)),
+        Clip::video(&green).with_pan_zoom(Rect::new(0, 0, 0, 64), Rect::new(0, 0, 64, 64)),
     ] {
         let request = RenderVideo::new([Clip::image(&first, 30), invalid], &failed);
         for request in [request.clone().with_max_seconds(1), request] {
@@ -1045,18 +1048,25 @@ async fn real_fractional_samples_per_frame_and_independent_soundtrack() {
     // Each half-second clip rounds to 15 frames at 29 fps. The 28-frame
     // result ends at round(28 * 48000 / 29), independent of the two cuts.
     let total = (28 * 48_000 + 14) / 29;
-    let request = |output, end| {
+    let score = |end| {
+        AudioMix::new([
+            AudioClip::new(&music).with_trim(AudioTime::Samples(0)..AudioTime::Samples(end))
+        ])
+    };
+    let bad = score(total + 1);
+    let good = score(total);
+    let request = |output, mix| {
         RenderVideo::new([&source, &source], output)
             .with_fps(29)
             .with_timing(ClipTiming::Duration)
             .with_transition_after(0, Transition::dissolve(2))
             .with_audio(VideoAudio::Replace(&music))
-            .with_audio_placement(AudioPlacement::new(&music, 0..end, 0))
+            .with_audio_mix(mix)
     };
-    let err = m.execute(request(&invalid, total + 1)).await.unwrap_err();
+    let err = m.execute(request(&invalid, &bad)).await.unwrap_err();
     assert_eq!(err.local_media().unwrap().input_index, Some(3));
     assert!(!invalid.exists());
-    m.execute(request(&result, total)).await.unwrap();
+    m.execute(request(&result, &good)).await.unwrap();
     assert_eq!(frames(&result).len(), 28 * 64 * 64 * 3);
     let raw = tool(
         "ffmpeg",
@@ -1309,7 +1319,8 @@ async fn real_unmixed_replacement_keeps_its_sample_rate_and_layout() {
                 .execute(
                     RenderVideo::new([&primary], &mix)
                         .with_audio(VideoAudio::Replace(&audio))
-                        .with_audio_placement(AudioPlacement::new(&audio, 0..12000, 0)),
+                        .with_audio_mix(&AudioMix::new([AudioClip::new(&audio)
+                            .with_trim(AudioTime::Samples(0)..AudioTime::Samples(12000))])),
                 )
                 .await
                 .unwrap();

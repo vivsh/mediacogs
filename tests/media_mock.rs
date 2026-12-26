@@ -164,8 +164,8 @@ async fn probes_and_edits_use_borrowed_requests_without_opening_sources() {
         )
         .extract_last_frame(Fixture::bytes(b"end"))
         .media(
-            Media::mix_audio(Fixture::bytes(b"mix"))
-                .matching("gain", |r| r.tracks[0].gain_db == -6.0),
+            Media::render_audio(Fixture::bytes(b"mix"))
+                .matching("gain", |r| r.mix.clips()[0].gain_db == -6.0),
         )
         .trim_video(Fixture::bytes(b"short"))
         .media(
@@ -213,9 +213,9 @@ async fn probes_and_edits_use_borrowed_requests_without_opening_sources() {
     mock.execute(ExtractLastFrame::new(&input, &dir.path().join("end")))
         .await
         .unwrap();
-    mock.execute(MixAudio::new(
+    mock.execute(RenderAudio::new(
+        &AudioMix::new([AudioClip::new(&input).with_gain_db(-6.)]),
         &dir.path().join("mix"),
-        [MixTrack::new(&input).with_gain_db(-6.)],
     ))
     .await
     .unwrap();

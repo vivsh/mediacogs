@@ -1,6 +1,6 @@
 //! Streaming RGB composition on the existing output picture clock.
 use super::{
-    Framing, Layer, LocalIssue, LocalMediaDiagnostic, LocalStage, MediaProcessor, Rect, Tool,
+    Framing, Layer, LocalStage, Mask, MaskChannel, MediaProcessor, Rect, Tool,
     image::{invalid, size},
     layer::{self, Content},
     still, still_codec,
@@ -12,9 +12,13 @@ use serde::Deserialize;
 use std::{ops::Range, path::Path, process::Command};
 
 #[derive(Deserialize)]
-struct Picture {
+pub(super) struct Picture {
+    codec_name: Option<String>,
+    #[serde(default)]
+    tags: std::collections::BTreeMap<String, String>,
     width: u32,
     height: u32,
+    pix_fmt: Option<String>,
     sample_aspect_ratio: Option<String>,
     color_transfer: Option<String>,
     #[serde(default)]
@@ -29,7 +33,7 @@ struct Streams {
     streams: Vec<Picture>,
 }
 
-async fn picture(
+pub(super) async fn picture(
     runner: &impl Runner,
     op: &'static str,
     path: &Path,
@@ -39,7 +43,7 @@ async fn picture(
         "-select_streams",
         "V:0",
         "-show_entries",
-        "stream=width,height,sample_aspect_ratio,color_transfer:stream_side_data=rotation",
+        "stream=codec_name,width,height,pix_fmt,sample_aspect_ratio,color_transfer:stream_tags=alpha_mode:stream_side_data=rotation",
         "-of",
         "json",
     ]);
@@ -62,6 +66,19 @@ async fn picture(
     Ok(p)
 }
 impl Picture {
+    fn vp9_alpha(&self) -> bool {
+        self.codec_name.as_deref() == Some("vp9")
+            && self
+                .tags
+                .iter()
+                .any(|(name, value)| name.eq_ignore_ascii_case("alpha_mode") && value == "1")
+    }
+    pub(super) fn configure_decoder(&self, cmd: &mut Command) {
+        if self.vp9_alpha() {
+            tools::vp9_alpha_decoder(cmd);
+        }
+    }
+
     fn display(&self, op: &'static str) -> Result<(f64, u32, u32), MediaError> {
         let sar = self
             .sample_aspect_ratio
@@ -91,6 +108,50 @@ impl Picture {
     }
 }
 
+/// A mask involving a movie is applied by FFmpeg before the combined transform.
+fn deferred_mask<'a>(layer: &Layer<'a>) -> Option<Mask<'a>> {
+    layer.mask.filter(|m| {
+        matches!(layer.content, Content::Video { .. }) || matches!(m, Mask::Video { .. })
+    })
+}
+
+fn validate_layer(
+    layer: &Layer<'_>,
+    total: u32,
+    canvas: (u32, u32),
+    op: &'static str,
+) -> Result<Range<u32>, MediaError> {
+    layer.validate().map_err(|m| invalid(op, m))?;
+    let range = layer.range.clone().unwrap_or(0..total);
+    if range.is_empty()
+        || range.end > total
+        || layer.fade_in.max(layer.fade_out) > range.end - range.start
+    {
+        return Err(invalid(
+            op,
+            "layer range or fades exceed the active output interval",
+        ));
+    }
+    let len = range.end - range.start;
+    super::subtitles::validate(layer, canvas, len)?;
+    if let Some(motion) = layer.motion {
+        motion.validate(len)?;
+    }
+    let mask = deferred_mask(layer);
+    if (layer.motion.is_some() || mask.is_some()) && layer.blend.filter().is_some() {
+        return Err(invalid(op, "dynamic layer geometry requires normal blend"));
+    }
+    if (mask.is_some() || matches!(layer.content, Content::Video { .. }))
+        && layer.transform.shear != (0., 0.)
+    {
+        return Err(invalid(
+            op,
+            "moving video layers and masks do not support shear",
+        ));
+    }
+    Ok(range)
+}
+
 pub(super) async fn append(
     runner: &MediaProcessor,
     op: &'static str,
@@ -111,72 +172,92 @@ pub(super) async fn append(
     let (mut moving, mut blending) = (false, false);
     for (i, layer) in layers.into_iter().enumerate() {
         let input = target.first_input + target.omitted_inputs + i;
-        layer
-            .validate()
-            .map_err(|m| invalid(op, m).with_local_input_index(input))?;
+        let indexed = |e: MediaError| e.with_local_input_index(input);
+        let range = validate_layer(&layer, total, target.dimensions, op).map_err(indexed)?;
+        let len = range.end - range.start;
         let repeat = !layer.needs_clock();
-        let range = layer.range.clone().unwrap_or(0..total);
+        let captions = matches!(layer.content, Content::Subtitles(..));
         let fades = (layer.fade_in, layer.fade_out);
-        if range.is_empty()
-            || range.end > total
-            || fades.0 > range.end - range.start
-            || fades.1 > range.end - range.start
-        {
-            return Err(
-                invalid(op, "layer range or fades exceed the active output interval")
-                    .with_local_input_index(input),
-            );
-        }
         let mode = layer.blend.filter();
-        let Some(prepared) = prepare_layer(
-            runner,
-            op,
-            staging,
-            &target,
-            LayerInput {
-                layer,
-                index: i,
-                input,
-                fps,
-                range: &range,
-            },
-        )
-        .await
-        .map_err(|e| e.with_local_input_index(input))?
+        let motion = layer.motion;
+        let mask = deferred_mask(&layer);
+        let mut layer = layer;
+        // Mask coordinates refer to the fitted box. Rotate or flip the combined
+        // raster only once, after coverage has been applied.
+        let (anchor, offset) = layer.anchor_offset();
+        let transform = layer.transform;
+        if mask.is_some() {
+            layer.mask = None;
+            layer.transform = Default::default();
+        }
+        let full = motion.is_some() || mask.is_some();
+        let Some(mut prepared) =
+            prepare_layer(runner, staging, &target, layer, (i, input), len, full)
+                .await
+                .map_err(indexed)?
         else {
+            check_skipped_mask(runner, mask, input, fps, len)
+                .await
+                .map_err(indexed)?;
             continue;
         };
 
         if next_input == target.first_input {
             graph.push_str(&format!(
-                ";[picture]format=gbrp,settb=1/{fps},setpts=N[composite]"
+                ";[picture]format={},settb=1/{fps},setpts=N[composite]",
+                if target.alpha { "gbrap" } else { "gbrp" }
             ));
             picture = "composite".into();
         }
+        moving |= prepared.moving.is_some();
+        prepared
+            .open(cmd, fps, captions, if repeat { 1 } else { len })
+            .map_err(indexed)?;
         let mut filters = prepared.filters;
-        if prepared.moving {
-            moving = true;
-        } else {
-            cmd.args(["-framerate", &fps.to_string()]);
-            if !repeat && range.len() > 1 {
-                filters.push_str(&format!(",tpad=stop={}:stop_mode=clone", range.len() - 1));
+        let rect = prepared.destination;
+        let mut active = (rect.width, rect.height);
+        let mut origin = prepared.origin;
+        let source = next_input;
+        next_input += 1;
+        if let Some(mask) = mask {
+            let result = append_mask(
+                runner,
+                (cmd, &mut filters),
+                mask,
+                staging,
+                (i, next_input),
+                (active, fps, len),
+            )
+            .await
+            .map_err(indexed)?;
+            next_input += usize::from(result);
+            if !transform.is_identity() {
+                filters.push_str(",premultiply=inplace=1");
+                active = transform_filters(&mut filters, transform, active, op).map_err(indexed)?;
+                filters.push_str(",unpremultiply=inplace=1,format=gbrap");
+                let (x, y) = anchor.position(target.dimensions, active);
+                origin = (x + i64::from(offset.0), y + i64::from(offset.1));
             }
         }
-        let demuxer = if prepared.moving {
-            tools::VIDEO
+        append_fades(&mut filters, len, fades);
+        let position = if full {
+            let motion = motion.unwrap_or_default();
+            let pad = motion.filters(&mut filters, len, active).map_err(indexed)?;
+            Some(motion.position(origin, range.start, len, pad))
         } else {
-            "png_pipe"
+            None
         };
-        tools::input(cmd, demuxer, &prepared.path, op)
-            .map_err(|e| e.with_local_input_index(input))?;
-        append_fades(&mut filters, range.end - range.start, fades);
         graph.push_str(&format!(
-            ";[{next_input}:V:0]{filters},settb=1/{fps},setpts=N+{}[layer{i}]",
+            ";[{source}:V:0]{filters},settb=1/{fps},setpts=N+{}[layer{i}]",
             range.start
         ));
-        next_input += 1;
         blending |= mode.is_some();
-        append_layer(graph, &picture, i, prepared.destination, mode, repeat);
+        if let Some(position) = position {
+            let policy = if repeat { "repeat" } else { "pass" };
+            graph.push_str(&format!(";[{picture}][layer{i}]overlay={position}:format=gbrp:alpha=straight:eof_action={policy}[composite{i}]"))
+        } else {
+            append_layer(graph, &picture, i, rect, mode, repeat);
+        }
         picture = format!("composite{i}");
     }
     if next_input != target.first_input {
@@ -224,83 +305,96 @@ async fn check_filters(
     moving: bool,
     blending: bool,
 ) -> Result<(), MediaError> {
-    let mut cmd = tools::command(Tool::Ffmpeg);
-    cmd.arg("-filters");
-    let list = runner
-        .run(op, LocalStage::Discovery, Tool::Ffmpeg, cmd, 128 * 1024)
-        .await?;
-    let list =
-        std::str::from_utf8(&list).map_err(|_| invalid(op, "invalid FFmpeg filter listing"))?;
-    let needed = ["overlay", "fade", "tpad"]
-        .into_iter()
-        .chain(
-            moving
-                .then_some(["premultiply", "unpremultiply", "rotate"])
-                .into_iter()
-                .flatten(),
-        )
-        .chain(
-            blending
-                .then_some(["blend", "alphamerge", "alphaextract"])
-                .into_iter()
-                .flatten(),
-        );
-    for filter in needed {
-        if !list
-            .lines()
-            .any(|line| line.split_whitespace().nth(1) == Some(filter))
-        {
-            return Err(LocalMediaDiagnostic::new(
-                LocalStage::Discovery,
-                LocalIssue::IncompatibleBuild,
-            )
-            .error(op, format!("composition requires FFmpeg filter {filter}")));
-        }
+    let mut needed = vec!["overlay", "fade", "tpad"];
+    if moving {
+        needed.extend(["premultiply", "unpremultiply", "rotate"]);
     }
-    Ok(())
+    if blending {
+        needed.extend(["blend", "alphamerge", "alphaextract"]);
+    }
+    tools::check_list(runner, op, Tool::Ffmpeg, "-filters", &needed).await
 }
 
 struct Prepared {
-    moving: bool,
+    moving: Option<Picture>,
     path: std::path::PathBuf,
     filters: String,
     destination: Rect,
+    origin: (i64, i64),
 }
-struct LayerInput<'a> {
-    layer: Layer<'a>,
-    index: usize,
-    input: usize,
-    fps: u32,
-    range: &'a Range<u32>,
+impl Prepared {
+    fn open(
+        &mut self,
+        cmd: &mut Command,
+        fps: u32,
+        captions: bool,
+        hold: u32,
+    ) -> Result<(), MediaError> {
+        let demuxer = if let Some(pic) = &self.moving {
+            pic.configure_decoder(cmd);
+            tools::VIDEO
+        } else {
+            cmd.args(["-framerate", &fps.to_string()]);
+            if captions {
+                cmd.args(["-f", "image2", "-start_number", "0"]);
+                "image2"
+            } else {
+                if hold > 1 {
+                    self.filters
+                        .push_str(&format!(",tpad=stop={}:stop_mode=clone", hold - 1));
+                }
+                "png_pipe"
+            }
+        };
+        tools::input(cmd, demuxer, &self.path, super::render_video::OP)
+    }
 }
 
 async fn prepare_layer(
     runner: &MediaProcessor,
-    op: &'static str,
     staging: &Path,
     target: &Target,
-    layer: LayerInput<'_>,
+    layer: Layer<'_>,
+    (index, input): (usize, usize),
+    active: u32,
+    full: bool,
 ) -> Result<Option<Prepared>, MediaError> {
-    let LayerInput {
-        layer,
-        index,
-        input,
-        fps,
-        range,
-    } = layer;
-    let active = range.end - range.start;
-    let invisible = active == 0
-        || layer.opacity == 0.
+    let op = super::render_video::OP;
+    let fps = target.fps;
+    let invisible = layer.opacity == 0.
         || (active == 1 && (layer.fade_in > 0 || layer.fade_out > 0))
         || (active == 2 && layer.fade_in > 0 && layer.fade_out > 0);
+    if matches!(layer.content, Content::Subtitles(..)) {
+        if invisible {
+            return Ok(None);
+        }
+        let (path, mut filters, size) =
+            super::subtitles::stage(&layer, staging, index, target.dimensions, active, fps).await?;
+        let origin = layer.placement(target.dimensions, size);
+        let Some((destination, (x, y))) = region(size, origin, target.dimensions, full) else {
+            return Ok(None);
+        };
+        if size != (destination.width, destination.height) {
+            filters.push_str(&format!(
+                ",crop={}:{}:{x}:{y}:exact=1",
+                destination.width, destination.height
+            ));
+        }
+        return Ok(Some(Prepared {
+            path,
+            filters,
+            origin,
+            moving: None,
+            destination,
+        }));
+    }
     let offset_frames = layer.offset_frames;
     let Content::Video { path } = layer.content else {
         let still = layer::prepare(Some(runner), layer, target.dimensions, op, input).await?;
-        let Some((destination, (x, y))) = visible_region(
-            still.pixels.dimensions(),
-            (still.x, still.y),
-            target.dimensions,
-        ) else {
+        let origin = (still.x, still.y);
+        let Some((destination, (x, y))) =
+            region(still.pixels.dimensions(), origin, target.dimensions, full)
+        else {
             return Ok(None);
         };
         if invisible || !still.pixels.pixels().any(|p| p[3] > 0) {
@@ -309,15 +403,13 @@ async fn prepare_layer(
         let path = stage(op, staging, still, index, input).await?;
         let Rect { width, height, .. } = destination;
         return Ok(Some(Prepared {
-            moving: false,
+            moving: None,
             path,
             filters: format!("format=gbrap,crop={width}:{height}:{x}:{y}:exact=1"),
             destination,
+            origin,
         }));
     };
-    if layer.transform.shear != (0., 0.) {
-        return Err(invalid(op, "moving video layers do not support shear"));
-    }
     let need = offset_frames
         .checked_add(active)
         .ok_or_else(|| invalid(op, "moving layer source range overflows"))?;
@@ -333,11 +425,8 @@ async fn prepare_layer(
         ));
     }
     let (geometry, raster) = moving_geometry(op, &layer, p.display(op)?, target.dimensions)?;
-    let Some((destination, (x, y))) = visible_region(
-        raster,
-        layer.placement(target.dimensions, raster),
-        target.dimensions,
-    ) else {
+    let origin = layer.placement(target.dimensions, raster);
+    let Some((destination, (x, y))) = region(raster, origin, target.dimensions, full) else {
         return Ok(None);
     };
     if invisible {
@@ -349,10 +438,11 @@ async fn prepare_layer(
         "{cadence},trim=start_frame={offset_frames}:end_frame={need},setpts=PTS-STARTPTS,format=gbrap,premultiply=inplace=1,{geometry},crop={width}:{height}:{x}:{y}:exact=1,unpremultiply=inplace=1,colorchannelmixer=aa={opacity},format=gbrap"
     );
     Ok(Some(Prepared {
-        moving: true,
+        moving: Some(p),
         path: path.into(),
         filters,
         destination,
+        origin,
     }))
 }
 
@@ -362,7 +452,7 @@ fn moving_geometry(
     (aspect, sw, sh): (f64, u32, u32),
     canvas: (u32, u32),
 ) -> Result<(String, (u32, u32)), MediaError> {
-    let ((mut w, mut h), mut filters) = match layer.resolved_fit(canvas) {
+    let ((w, h), mut filters) = match layer.resolved_fit(canvas) {
         Some(fit) => {
             let (w, h) = size(fit.canvas, false, op)?;
             let graph = match fit.framing {
@@ -410,13 +500,23 @@ fn moving_geometry(
         );
         filters.push_str(&format!(",geq=r='r(X,Y)*{mask}':g='g(X,Y)*{mask}':b='b(X,Y)*{mask}':a='alpha(X,Y)*{mask}':interpolation=nearest"));
     }
-    if layer.transform.horizontal_flip {
+    let raster = transform_filters(&mut filters, layer.transform, (w, h), op)?;
+    Ok((filters, raster))
+}
+
+fn transform_filters(
+    filters: &mut String,
+    transform: super::layer_transform::Transform,
+    (mut w, mut h): (u32, u32),
+    op: &'static str,
+) -> Result<(u32, u32), MediaError> {
+    if transform.horizontal_flip {
         filters.push_str(",hflip");
     }
-    if layer.transform.vertical_flip {
+    if transform.vertical_flip {
         filters.push_str(",vflip");
     }
-    match layer.transform.rotation.rem_euclid(360.) {
+    match transform.rotation.rem_euclid(360.) {
         0. => {}
         90. => {
             filters.push_str(",transpose=clock");
@@ -443,7 +543,7 @@ fn moving_geometry(
     }
     still_codec::buffer_limit(w, h, 16)
         .map_err(|e| still_codec::failure(op, LocalStage::Validation, None, e))?;
-    Ok((filters, (w, h)))
+    Ok((w, h))
 }
 
 fn append_fades(filters: &mut String, len: u32, (entry, exit): (u32, u32)) {
@@ -464,6 +564,7 @@ fn append_fades(filters: &mut String, len: u32, (entry, exit): (u32, u32)) {
 
 pub(super) struct Target {
     pub dimensions: (u32, u32),
+    pub alpha: bool,
     pub first_input: usize,
     /// Primary inputs omitted after a playback cap. Diagnostics still use the request order.
     pub omitted_inputs: usize,
@@ -487,6 +588,18 @@ async fn stage(
 }
 
 /// Intersects the layer with the canvas and returns coordinates in both rasters.
+fn region(
+    (w, h): (u32, u32),
+    (x, y): (i64, i64),
+    canvas: (u32, u32),
+    full: bool,
+) -> Option<(Rect, (i64, i64))> {
+    if full {
+        Some((Rect::new(0, 0, w, h), (0, 0)))
+    } else {
+        visible_region((w, h), (x, y), canvas)
+    }
+}
 fn visible_region(
     (w, h): (u32, u32),
     (x, y): (i64, i64),
@@ -503,3 +616,152 @@ fn visible_region(
         (u - x, v - y),
     ))
 }
+
+/// Skipping invisible pixels must not turn an invalid source into a valid request.
+async fn check_skipped_mask(
+    r: &impl Runner,
+    mask: Option<Mask<'_>>,
+    input: usize,
+    fps: u32,
+    len: u32,
+) -> Result<(), MediaError> {
+    match mask {
+        Some(Mask::Video {
+            path,
+            offset_frames,
+            channel,
+        }) => {
+            check_video_mask(r, path, channel, offset_frames, fps, len).await?;
+        }
+        Some(Mask::Image {
+            input: source,
+            channel,
+        }) => {
+            still_codec::mask(
+                super::render_video::OP,
+                input,
+                source,
+                channel == MaskChannel::Alpha,
+            )
+            .await?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+async fn check_video_mask(
+    r: &impl Runner,
+    path: &Path,
+    channel: MaskChannel,
+    offset_frames: u32,
+    fps: u32,
+    len: u32,
+) -> Result<(Picture, u64, String), MediaError> {
+    let op = "render_video";
+    let need = u64::from(offset_frames) + u64::from(len);
+    let cadence = format!("setpts=PTS-STARTPTS,fps={fps}");
+    let pic = picture(r, op, path).await?;
+    if channel == MaskChannel::Alpha
+        && !pic.vp9_alpha()
+        && !pic.pix_fmt.as_deref().is_some_and(|x| {
+            x.starts_with("yuva")
+                || x.starts_with("gbrap")
+                || matches!(x, "rgba" | "bgra" | "argb" | "abgr")
+        })
+    {
+        return Err(invalid(op, "moving mask lacks decoded alpha"));
+    }
+    if count_filtered(r, op, path, &cadence, Some(need)).await? < need {
+        return Err(invalid(op, "mask ends before layer"));
+    }
+    Ok((pic, need, cadence))
+}
+
+/// Combine fitted coverage with the original alpha, never replacing it.
+async fn append_mask(
+    r: &MediaProcessor,
+    (cmd, s): (&mut Command, &mut String),
+    mask: Mask<'_>,
+    staging: &Path,
+    (i, input): (usize, usize),
+    ((w, h), fps, len): ((u32, u32), u32, u32),
+) -> Result<bool, MediaError> {
+    let op = "render_video";
+    let channel = match mask {
+        Mask::ChromaKey {
+            color: [red, green, blue],
+            similarity,
+            softness,
+        } => {
+            let d = format!(
+                "sqrt(pow(r(X,Y)-{red},2)+pow(g(X,Y)-{green},2)+pow(b(X,Y)-{blue},2))/441.67294"
+            );
+            let k = if softness == 0. {
+                format!("gt({d},{similarity})")
+            } else {
+                format!("clip(({d}-{similarity})/{softness},0,1)")
+            };
+            s.push_str(&format!(
+                ",geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*{k}':interpolation=nearest"
+            ));
+            return Ok(false);
+        }
+        Mask::Video {
+            path,
+            offset_frames,
+            channel,
+        } => {
+            let (pic, need, cadence) =
+                check_video_mask(r, path, channel, offset_frames, fps, len).await?;
+            pic.configure_decoder(cmd);
+            tools::input(cmd, tools::VIDEO, path, op)?;
+            format!(
+                "{cadence},trim=start_frame={offset_frames}:end_frame={need},setpts=PTS-STARTPTS,scale={w}:{h},format=gbrap,{}",
+                match channel {
+                    MaskChannel::Alpha => "alphaextract",
+                    MaskChannel::Luminance =>
+                        "geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='0.2126*r(X,Y)+0.7152*g(X,Y)+0.0722*b(X,Y)':interpolation=nearest,alphaextract",
+                }
+            )
+        }
+        Mask::Image { .. } => {
+            let data = super::mask::apply(
+                image::RgbaImage::from_pixel(w, h, image::Rgba([255; 4])),
+                mask,
+                op,
+                i,
+            )
+            .await?;
+            let path = stage(
+                op,
+                staging,
+                layer::PreparedLayer {
+                    pixels: data,
+                    x: 0,
+                    y: 0,
+                },
+                i + 1000000,
+                input,
+            )
+            .await?;
+            cmd.arg("-framerate").arg(fps.to_string());
+            tools::input(cmd, "png_pipe", &path, op)?;
+            "format=gbrap,alphaextract".into()
+        }
+    };
+    s.push_str(&format!(",split[maskfg{i}][original{i}];[original{i}]alphaextract[originala{i}];[{input}:V:0]{channel}[matte{i}];[originala{i}][matte{i}]blend=all_mode=multiply[coverage{i}];[maskfg{i}][coverage{i}]alphamerge,format=gbrap"));
+    Ok(true)
+}
+pub(super) async fn display_size(
+    r: &impl Runner,
+    path: &Path,
+    op: &'static str,
+) -> Result<(u32, u32), MediaError> {
+    let (_, w, h) = picture(r, op, path).await?.display(op)?;
+    Ok((w, h))
+}
+
+#[cfg(test)]
+#[path = "tests/video_composition.rs"]
+mod tests;

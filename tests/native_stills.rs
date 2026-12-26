@@ -453,3 +453,64 @@ async fn scripted_text_render_uses_the_existing_local_output_boundary() {
     assert_eq!(small, b"small");
     mock.verify().unwrap();
 }
+
+#[tokio::test]
+async fn still_masks_preserve_source_alpha_and_reject_missing_channels() {
+    use mediacogs::{
+        Canvas, CompareFrames, ImageEncoding, ImageProcessor, Layer, Mask, MaskChannel, RenderImage,
+    };
+    let p = ImageProcessor::new();
+    let mut matte = vec![];
+    let size = Canvas::exact(16, 16);
+    p.execute(RenderImage::blank(size, &mut matte).with_layer(Layer::color([255, 255, 255, 128])))
+        .await
+        .unwrap();
+    let mut dst = vec![];
+    p.execute(RenderImage::blank(size, &mut dst).with_layer(
+        Layer::color([255, 0, 0, 128]).with_mask(Mask::Image {
+            input: (&matte).into(),
+            channel: MaskChannel::Alpha,
+        }),
+    ))
+    .await
+    .unwrap();
+    let im = image::load_from_memory(&dst).unwrap().into_rgba8();
+    assert_eq!(im[(0, 0)].0, [255, 0, 0, 64]);
+    assert_eq!(
+        p.execute(CompareFrames::new(&dst, &dst)).await.unwrap(),
+        [0.; 4]
+    );
+    let mut jpeg = vec![];
+    p.execute(
+        RenderImage::blank(size, &mut jpeg).with_encoding(ImageEncoding::Jpeg { quality: 90 }),
+    )
+    .await
+    .unwrap();
+    let before = dst.clone();
+    assert!(
+        p.execute(
+            RenderImage::blank(size, &mut dst).with_layer(Layer::color([255; 4]).with_mask(
+                Mask::Image {
+                    input: (&jpeg).into(),
+                    channel: MaskChannel::Alpha
+                }
+            ))
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(before, dst);
+    p.execute(RenderImage::blank(size, &mut dst).with_layer(
+        Layer::color([0, 255, 0, 255]).with_mask(Mask::ChromaKey {
+            color: [0, 255, 0],
+            similarity: 0.01,
+            softness: 0.,
+        }),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        image::load_from_memory(&dst).unwrap().into_rgba8()[(0, 0)][3],
+        0
+    );
+}

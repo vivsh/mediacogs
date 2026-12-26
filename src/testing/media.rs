@@ -49,6 +49,35 @@ impl<T> From<T> for Reply<T> {
 /// A borrowed view of the request. Only the matcher survives execution.
 #[non_exhaustive]
 pub enum MediaCall<'a> {
+    /// Report candidate cuts and mean absolute normalized luma changes.
+    #[cfg(feature = "ffmpeg")]
+    DetectSceneChanges(&'a DetectSceneChanges<'a>),
+    /// Find runs with mean luma below or equal to the normalized threshold.
+    #[cfg(feature = "ffmpeg")]
+    DetectBlackFrames(&'a DetectBlackFrames<'a>),
+    /// Find runs of consecutive low-change frames, including the first matching neighbor.
+    #[cfg(feature = "ffmpeg")]
+    DetectFrozenFrames(&'a DetectFrozenFrames<'a>),
+    /// Average absolute luma changes by presentation interval, starting at zero.
+    #[cfg(feature = "ffmpeg")]
+    MeasureMotion(&'a MeasureMotion<'a>),
+    /// Find sample intervals at or below a dBFS threshold on the stereo 48 kHz clock.
+    #[cfg(feature = "ffmpeg")]
+    DetectSilence(&'a DetectSilence<'a>),
+    /// Return minimum and maximum sample across both channels for each time bin.
+    #[cfg(feature = "ffmpeg")]
+    AudioWaveform(&'a AudioWaveform<'a>),
+    /// Measure integrated loudness and true peak for stereo playback.
+    #[cfg(feature = "ffmpeg")]
+    MeasureLoudness(&'a MeasureLoudness<'a>),
+    /// Render a contact sheet.
+    #[cfg(feature = "ffmpeg")]
+    ContactSheet(&'a ContactSheet<'a>),
+    /// Compare two input images.
+    CompareFrames(&'a CompareFrames<'a>),
+    /// Extract frames into a new directory.
+    #[cfg(feature = "ffmpeg")]
+    ExtractFrames(&'a ExtractFrames<'a>),
     /// Render a still.
     RenderImage(&'a RenderImage<'a>),
     /// Render a title.
@@ -69,7 +98,7 @@ pub enum MediaCall<'a> {
     ExtractLastFrame(&'a ExtractLastFrame<'a>),
     /// Mix audio tracks.
     #[cfg(feature = "ffmpeg")]
-    MixAudio(&'a MixAudio<'a>),
+    RenderAudio(&'a RenderAudio<'a>),
     /// Trim by elapsed time.
     #[cfg(feature = "ffmpeg")]
     TrimVideo(&'a TrimVideo<'a>),
@@ -200,6 +229,44 @@ macro_rules! operation {
         }
     };
 }
+#[cfg(feature = "ffmpeg")]
+operation!(detect_scene_changes, DetectSceneChanges, Vec<(u32, f32)>);
+#[cfg(feature = "ffmpeg")]
+operation!(
+    detect_black_frames,
+    DetectBlackFrames,
+    Vec<std::ops::Range<u32>>
+);
+#[cfg(feature = "ffmpeg")]
+operation!(
+    detect_frozen_frames,
+    DetectFrozenFrames,
+    Vec<std::ops::Range<u32>>
+);
+#[cfg(feature = "ffmpeg")]
+operation!(measure_motion, MeasureMotion, Vec<f32>);
+#[cfg(feature = "ffmpeg")]
+operation!(detect_silence, DetectSilence, Vec<std::ops::Range<u64>>);
+#[cfg(feature = "ffmpeg")]
+operation!(audio_waveform, AudioWaveform, Vec<(f32, f32)>);
+#[cfg(feature = "ffmpeg")]
+operation!(measure_loudness, MeasureLoudness, Loudness);
+#[cfg(feature = "ffmpeg")]
+operation!(contact_sheet, ContactSheet, image);
+
+operation!(compare_frames, CompareFrames, [f64; 4]);
+#[cfg(feature = "ffmpeg")]
+operation!(
+    extract_frames,
+    ExtractFrames,
+    Vec<Fixture>,
+    async |r: ExtractFrames<'_>, v: Vec<Fixture>| {
+        if v.len() != r.frames.len() {
+            return Err(mismatch("wrong number of frames"));
+        }
+        publish_frames(r.output, v).await
+    }
+);
 operation!(render_image, RenderImage, image);
 operation!(image_thumbnail, ImageThumbnail, image);
 operation!(
@@ -212,13 +279,38 @@ operation!(measure_text, MeasureText, Canvas);
 operation!(probe_media, ProbeMedia, MediaInfo);
 operation!(validate_media, ValidateMedia, ());
 #[cfg(feature = "ffmpeg")]
-operation!(render_video, RenderVideo, file);
+operation!(
+    render_video,
+    RenderVideo,
+    Fixture,
+    async |r: RenderVideo<'_>, f: Fixture| {
+        if r.encoding == VideoEncoding::PngSequence {
+            let Fixture::File(source) = f else {
+                return Err(mismatch("PNG sequence requires a fixture directory"));
+            };
+            let io = |e| crate::processing::io_error("mock_frames", LocalStage::Render, e);
+            let mut reader = tokio::fs::read_dir(&source).await.map_err(io)?;
+            let mut frames = Vec::new();
+            while reader.next_entry().await.map_err(io)?.is_some() {
+                if frames.len() == 4096 {
+                    return Err(mismatch("excessive frame count"));
+                }
+                frames.push(Fixture::file(
+                    source.join(format!("{:06}.png", frames.len())),
+                ));
+            }
+            publish_frames(r.output, frames).await
+        } else {
+            f.publish(ImageOutput::File(r.output)).await
+        }
+    }
+);
 #[cfg(feature = "ffmpeg")]
 operation!(video_thumbnail, VideoThumbnail, image);
 #[cfg(feature = "ffmpeg")]
 operation!(extract_last_frame, ExtractLastFrame, file);
 #[cfg(feature = "ffmpeg")]
-operation!(mix_audio, MixAudio, file);
+operation!(render_audio, RenderAudio, file);
 #[cfg(feature = "ffmpeg")]
 operation!(trim_video, TrimVideo, file);
 #[cfg(feature = "ffmpeg")]
@@ -281,4 +373,19 @@ impl<R: ScriptedRequest> ExecuteLocal<R> for MediaMock {
             (_, Err(cleanup)) => Err(cleanup),
         }
     }
+}
+
+#[cfg(feature = "ffmpeg")]
+async fn publish_frames(path: &std::path::Path, frames: Vec<Fixture>) -> Result<(), MediaError> {
+    if frames.is_empty() {
+        return Err(mismatch("empty image sequence"));
+    }
+    crate::processing::publish_output("mock_frames", path, true, async |dir| {
+        for (n, f) in frames.into_iter().enumerate() {
+            f.publish(ImageOutput::File(&dir.join(format!("{n:06}.png"))))
+                .await?
+        }
+        Ok(())
+    })
+    .await
 }
