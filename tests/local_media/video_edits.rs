@@ -62,7 +62,7 @@ fn pixel(frame: &[u8], x: usize, y: usize) -> &[u8] {
 async fn pan_zoom_endpoints_and_overlays() {
     let dir = tempfile::tempdir().unwrap();
     let source = png(RgbaImage::from_fn(128, 96, |x, y| {
-        Rgba([(x + 16) as u8, (y * 2 + 16) as u8, 24, 255])
+        Rgba([(x + 16) as u8, (y * 2 + 16) as u8, (x + y + 16) as u8, 255])
     }));
     let logo = png(RgbaImage::from_pixel(12, 12, Rgba([0, 0, 255, 255])));
     let timed = png(RgbaImage::from_pixel(12, 12, Rgba([255, 255, 255, 255])));
